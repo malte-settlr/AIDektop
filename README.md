@@ -1,45 +1,65 @@
 # AI Workspace (AIDektop)
 
-A fullscreen macOS cockpit for AI-assisted development, implementing **wireframe 1a** of the
-AI Workspace design. One screen, three columns:
+A fullscreen cockpit for AI-assisted development, implementing **wireframe 1a** of the
+AI Workspace design. One screen, three columns — available as a **native Mac app** and as a
+**web app** that runs in any Chrome-like browser.
 
 ```
 ┌────────────┬──────────────────────────────┬──────────────────────────┐
-│  PROJECTS  │  PULL REQUEST (embedded      │  LIVE PREVIEW (embedded  │
-│            │  Chromium — github.com)      │  Chromium — Vercel)      │
-│  PR tabs   ├──────────────────────────────┤                          │
-│  w/ state  │  CLAUDE CHAT                 │  auto-reloads on every   │
-│  pipeline  │  (Claude API, streaming)     │  new Vercel deployment   │
+│  PROJECTS  │  PULL REQUEST                │  LIVE PREVIEW (Vercel)   │
+│            │                              │                          │
+│  PR tabs   ├──────────────────────────────┤  auto-reloads on every   │
+│  w/ state  │  CLAUDE CHAT                 │  new Vercel deployment   │
+│  pipeline  │  (Claude API, streaming)     │                          │
 └────────────┴──────────────────────────────┴──────────────────────────┘
 ```
 
 - **Left — project tabs.** Every open PR of your configured repos, with a live state
   pipeline derived from the GitHub API: `Claude working/done → CI → Vercel preview → review`.
   Claude Code sessions are detected from their `claude/*` branches and draft state.
-- **Center — the PR itself.** The real github.com PR page, embedded. Below it, a chat panel
-  talking to the Claude API, grounded with the selected PR's context (branch, CI, preview…).
+- **Center — the PR + chat.** The pull request itself, plus a chat panel talking to the
+  Claude API, grounded with the selected PR's context (branch, CI, preview…).
   "Summarize PR" attaches the actual diff.
-- **Right — live preview.** The PR's latest Vercel deployment. The app polls GitHub's
-  Deployments API and **reloads this pane automatically whenever Vercel finishes a new
+- **Right — live preview.** The PR's latest Vercel deployment. Both apps poll GitHub's
+  Deployments API and **reload this pane automatically whenever Vercel finishes a new
   deployment** for the selected PR (with a toast).
 
-## Can web pages really be embedded?
+## Two versions, one difference
 
-Yes. The app is Electron; each web pane is a `WebContentsView` — a real Chromium browser
-context, not an `<iframe>`. `X-Frame-Options`/`frame-ancestors` (which block iframes)
-don't apply, so github.com and Vercel previews render fully. Sessions persist
-(`persist:` partition), so you log in to GitHub once inside the app and stay logged in.
-The chat deliberately uses the Claude API instead of embedding claude.ai — an API panel is
-faster, keyboard-friendly, and immune to embedded-login/Cloudflare friction.
+| | `npm start` — Mac app (Electron) | `web/` — browser app |
+|---|---|---|
+| PR pane | the **real github.com page**, embedded | **native panel** rendered from the API (Overview / Diff / Activity tabs) |
+| Why | `WebContentsView` is a real Chromium context — `X-Frame-Options` doesn't apply, logins persist | github.com refuses to be iframed, so the web app renders the PR itself |
+| Vercel preview | embedded Chromium view | `<iframe>` (previews usually allow embedding¹) |
+| Claude chat | Claude API from the main process | Claude API straight from the browser (CORS opt-in header) |
+| Fullscreen | native macOS fullscreen | ⛶ button / F11 |
+| Secrets | `settings.json` in Application Support | this browser's localStorage |
 
-## Run it
+¹ If a preview refuses to render (deployment protection / custom `X-Frame-Options`), use ↗ to open it
+in a tab — everything else keeps working.
+
+Both share the same engine: `shared/github-core.js` (state derivation + Vercel discovery)
+and `shared/claude-core.js` (streaming chat), unit-tested with `node:test`.
+
+## Run the Mac app
 
 ```bash
 npm install
 npm start          # opens fullscreen; AIDEKTOP_WINDOWED=1 npm start for a window
+npm run dist       # package a .dmg (electron-builder)
 ```
 
-First launch opens Settings (also ⌘,):
+## Run the web app
+
+```bash
+npm run web        # serves the repo → open http://localhost:5173/web/
+```
+
+…or deploy the repository as a static site (Vercel/Netlify/Pages) and open `/web/`.
+No build step, no server code — the browser talks to `api.github.com` and
+`api.anthropic.com` directly.
+
+## Configure (both apps, ⌘, or ⚙)
 
 | Field | Notes |
 |---|---|
@@ -48,39 +68,37 @@ First launch opens Settings (also ⌘,):
 | Claude API key | from console.anthropic.com — powers the chat panel |
 | Chat model / sync interval | defaults: Claude Sonnet 5, 45 s |
 
-Both keys stay on your machine (`~/Library/Application Support/AI Workspace/settings.json`).
-
-## Package a Mac app
-
-```bash
-npm run dist       # dmg + zip in dist/ via electron-builder
-```
+Keys never leave your machine/browser and are only sent to the two APIs above.
 
 ## How the pieces work
 
-- `electron/main.js` — window, app menu, polling loop, preview auto-update, IPC.
-- `electron/views.js` — the two `WebContentsView`s. The renderer measures its placeholder
-  panes and reports pixel rects; the views are positioned on top. While a modal is open or
-  a divider is dragged the views hide, since native views always stack above the DOM.
-- `electron/github.js` — REST polling + state derivation. Vercel previews are discovered via
+- `shared/github-core.js` — REST polling + state derivation. Vercel previews are discovered via
   the Deployments API (`environment_url`), falling back to the `vercel[bot]` "Visit Preview"
   comment, then legacy commit statuses. Enrichment is cached per head-SHA with a TTL so
   polling stays far inside the 5000 req/h rate limit; the selected PR is always fresh.
-- `electron/claude.js` — Claude Messages API with SSE streaming; system prompt carries the
-  selected PR's live state so answers are grounded in what's on screen.
-- `renderer/` — the shell UI (sidebar, toolbars, chat, dividers, settings), vanilla JS/CSS.
+  New-deployment detection compares each PR's `deployKey` (deployment id / comment id) between
+  polls — a change reloads the preview pane and toasts, even for background projects.
+- `shared/claude-core.js` — Claude Messages API with SSE streaming; the system prompt carries
+  the selected PR's live state so answers are grounded in what's on screen.
+- `electron/main.js` + `electron/views.js` — window, menu, polling, and the two
+  `WebContentsView`s: the renderer measures its placeholder panes and reports pixel rects;
+  the views are positioned on top (and hide during modals/divider drags, since native views
+  always stack above the DOM).
+- `renderer/` — the Mac app's shell UI (sidebar, toolbars, chat, dividers, settings).
+- `web/` — the browser shell: same layout and sidebar, native PR panel (description,
+  checks, diff viewer, comments), Vercel iframe, localStorage settings.
 
-New deployment detection: each poll compares the PR's `deployKey` (deployment id / comment id);
-when it changes, the preview pane reloads and a toast appears — including for background
-projects, so you see when *any* PR's preview goes live.
-
-Keyboard: ⌘R reload PR pane · ⌘⇧R reload preview · ⌘⇧S sync now · ⌘, settings.
+Keyboard (Mac app): ⌘R reload PR pane · ⌘⇧R reload preview · ⌘⇧S sync now · ⌘, settings.
 
 ## Tests
 
 ```bash
-npm test           # node:test — state derivation, Vercel discovery, SSE parsing (no network)
+npm test
 ```
+
+`node:test` suites cover the state derivation and all three Vercel-discovery paths, Claude SSE
+parsing, and a full boot of the Electron main process (window + views + IPC + select flow)
+under a mocked `electron` module — no network, no binary needed.
 
 ## Design source
 

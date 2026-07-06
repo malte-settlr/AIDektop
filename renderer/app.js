@@ -416,6 +416,7 @@ function appendStream(text) {
   if (streamRaf) return;
   streamRaf = requestAnimationFrame(() => {
     streamRaf = 0;
+    if (!state.chat.streaming) return; // stream already finalized — the final renderChat owns the DOM
     const last = state.chat.messages[state.chat.messages.length - 1];
     if (!last || last.role !== 'assistant') return;
     last.content = streamBuf;
@@ -482,6 +483,10 @@ function bindChat() {
   api.onChatDone(({ chatKey, error, aborted }) => {
     if (chatKey !== state.chat.chatKey) return;
     state.chat.streaming = false;
+    if (streamRaf) {
+      cancelAnimationFrame(streamRaf);
+      streamRaf = 0;
+    }
     const last = state.chat.messages[state.chat.messages.length - 1];
     if (last?.role === 'assistant') {
       last.content = streamBuf || last.content;

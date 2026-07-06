@@ -14,6 +14,8 @@ async function streamChat({ apiKey, model, system, messages, maxTokens = 4096, s
       'content-type': 'application/json',
       'x-api-key': apiKey,
       'anthropic-version': '2023-06-01',
+      // CORS opt-in so the same module works from the web app; ignored elsewhere
+      'anthropic-dangerous-direct-browser-access': 'true',
     },
     body: JSON.stringify({
       model,
@@ -103,4 +105,6 @@ function buildSystem(pr) {
   );
 }
 
-module.exports = { streamChat, buildSystem };
+/* UMD: CommonJS for the Electron main process, global for the web app */
+if (typeof module !== 'undefined' && module.exports) module.exports = { streamChat, buildSystem };
+else (typeof window !== 'undefined' ? window : globalThis).ClaudeCore = { streamChat, buildSystem };

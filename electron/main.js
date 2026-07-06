@@ -3,8 +3,8 @@
 const path = require('path');
 const { app, BrowserWindow, ipcMain, Menu, shell } = require('electron');
 const Store = require('./store');
-const GitHub = require('./github');
-const { streamChat, buildSystem } = require('./claude');
+const GitHub = require('../shared/github-core');
+const { streamChat, buildSystem } = require('../shared/claude-core');
 const ViewManager = require('./views');
 
 // Software rendering in headless/VM environments (smoke tests, CI)
@@ -76,6 +76,7 @@ function restartPollTimer() {
   if (pollTimer) clearInterval(pollTimer);
   const seconds = Math.max(15, Number(store.data.pollSeconds) || 45);
   pollTimer = setInterval(() => pollNow(false), seconds * 1000);
+  pollTimer.unref?.(); // Electron's app lifecycle owns process lifetime, not this timer
 }
 
 /**

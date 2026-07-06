@@ -8,6 +8,7 @@
   "author": "Malte",
   "scripts": {
     "start": "electron .",
+    "web": "python3 -m http.server 5173",
     "test": "node --test 'test/*.test.js'",
     "smoke": "AIDEKTOP_SMOKE=1 electron . --no-sandbox --disable-gpu",
     "dist": "electron-builder --mac"

@@ -230,4 +230,6 @@ class GitHub {
   }
 }
 
-module.exports = GitHub;
+/* UMD: CommonJS for the Electron main process, global for the web app */
+if (typeof module !== 'undefined' && module.exports) module.exports = GitHub;
+else (typeof window !== 'undefined' ? window : globalThis).GitHubCore = GitHub;

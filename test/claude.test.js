@@ -2,7 +2,7 @@
 
 const { test } = require('node:test');
 const assert = require('node:assert');
-const { streamChat, buildSystem } = require('../electron/claude');
+const { streamChat, buildSystem } = require('../shared/claude-core');
 
 function sseResponse(events, { status = 200 } = {}) {
   const payload = events
