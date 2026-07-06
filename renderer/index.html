@@ -1,0 +1,150 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self'; img-src 'self' https: data:; connect-src 'none'" />
+  <title>AI Workspace</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div id="app">
+    <!-- ─────────────── titlebar (drag region) ─────────────── -->
+    <header id="titlebar">
+      <div class="traffic-spacer"></div>
+      <div class="app-brand"><span class="brand-mark">◆</span> AI Workspace</div>
+      <div id="crumb"></div>
+      <div class="titlebar-right">
+        <span id="sync-status" class="sync-status">—</span>
+        <button id="btn-refresh" class="icon-btn" title="Sync now (⌘⇧S)">⟳</button>
+        <button id="btn-settings" class="icon-btn" title="Settings (⌘,)">⚙</button>
+      </div>
+    </header>
+
+    <div id="main">
+      <!-- ─────────────── left: project tabs ─────────────── -->
+      <aside id="sidebar">
+        <div class="side-head">
+          <span>Projects</span>
+          <span id="proj-count" class="count-chip"></span>
+        </div>
+        <div id="project-list" class="project-list"></div>
+        <div class="side-foot">
+          <div class="conn-row"><span id="conn-github" class="conn-dot off"></span> GitHub <span id="rate-info" class="rate"></span></div>
+          <div class="conn-row"><span id="conn-claude" class="conn-dot off"></span> Claude API</div>
+        </div>
+      </aside>
+
+      <!-- ─────────────── center: PR view + chat ─────────────── -->
+      <section id="center">
+        <div class="pane-head">
+          <span class="pane-title">Pull Request</span>
+          <div class="nav-btns">
+            <button id="pr-back" class="icon-btn sm" title="Back" disabled>‹</button>
+            <button id="pr-forward" class="icon-btn sm" title="Forward" disabled>›</button>
+            <button id="pr-reload" class="icon-btn sm" title="Reload (⌘R)">⟳</button>
+          </div>
+          <div id="pr-url" class="url-chip" title=""></div>
+          <span id="pr-loading" class="loading-dot hidden"></span>
+          <span class="spacer"></span>
+          <button id="pr-external" class="icon-btn sm" title="Open in browser">↗</button>
+        </div>
+        <div id="pr-surface" class="surface">
+          <div class="placeholder" id="pr-placeholder">
+            <div class="ph-icon">⌥</div>
+            <div class="ph-title">No project selected</div>
+            <div class="ph-sub">Pick a pull request from the left to load it here.</div>
+          </div>
+        </div>
+        <div id="h-divider" class="h-divider" title="Drag to resize"></div>
+        <div id="chat">
+          <div class="pane-head chat-head">
+            <span class="pane-title">Claude</span>
+            <span id="chat-context" class="chip ctx-chip"></span>
+            <span class="spacer"></span>
+            <button id="chat-summarize" class="mini-btn" title="Ask Claude to summarize the selected PR (attaches the diff)">Summarize PR</button>
+            <button id="chat-clear" class="mini-btn">Clear</button>
+          </div>
+          <div id="chat-log" class="chat-log"></div>
+          <form id="composer" class="composer">
+            <textarea id="chat-input" rows="1" placeholder="Ask Claude about this project…  (⏎ send · ⇧⏎ newline)"></textarea>
+            <button id="chat-send" class="send-btn" type="submit" title="Send">➤</button>
+            <button id="chat-stop" class="send-btn stop hidden" type="button" title="Stop">■</button>
+          </form>
+        </div>
+      </section>
+
+      <div id="v-divider" class="v-divider" title="Drag to resize"></div>
+
+      <!-- ─────────────── right: live vercel preview ─────────────── -->
+      <section id="right">
+        <div class="pane-head">
+          <span class="pane-title">Live Preview</span>
+          <span id="preview-status" class="chip"></span>
+          <span id="preview-loading" class="loading-dot hidden"></span>
+          <span class="spacer"></span>
+          <span id="preview-auto" class="auto-note" title="Reloads automatically when Vercel finishes a new deployment for this PR">▲ auto-update</span>
+          <button id="preview-reload" class="icon-btn sm" title="Reload (⌘⇧R)">⟳</button>
+          <button id="preview-external" class="icon-btn sm" title="Open in browser">↗</button>
+        </div>
+        <div id="preview-surface" class="surface">
+          <div class="placeholder" id="preview-placeholder">
+            <div class="ph-icon">▲</div>
+            <div class="ph-title">No preview yet</div>
+            <div class="ph-sub">The latest Vercel deployment of the selected PR appears here automatically.</div>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <!-- ─────────────── toasts ─────────────── -->
+    <div id="toasts"></div>
+
+    <!-- ─────────────── settings modal ─────────────── -->
+    <div id="modal-backdrop" class="modal-backdrop hidden">
+      <div class="modal">
+        <div class="modal-head">
+          <span>Settings</span>
+          <button id="modal-close" class="icon-btn">✕</button>
+        </div>
+        <div id="onboarding-note" class="onboarding-note hidden">
+          Welcome! Connect GitHub and Claude to light up your workspace — both keys stay on this machine.
+        </div>
+        <label class="field">
+          <span class="field-label">GitHub personal access token</span>
+          <input id="set-github" type="password" placeholder="ghp_… or github_pat_… (repo read access)" autocomplete="off" />
+          <span class="field-hint">Needs read access to repos, pull requests, checks and deployments. <a href="https://github.com/settings/tokens" data-external>Create one ↗</a></span>
+        </label>
+        <label class="field">
+          <span class="field-label">Repositories <span class="dim">(one per line, owner/name)</span></span>
+          <textarea id="set-repos" rows="3" placeholder="malte-settlr/AIDektop&#10;vercel/next.js" spellcheck="false"></textarea>
+        </label>
+        <label class="field">
+          <span class="field-label">Claude API key</span>
+          <input id="set-anthropic" type="password" placeholder="sk-ant-…" autocomplete="off" />
+          <span class="field-hint">Powers the chat panel. <a href="https://console.anthropic.com/settings/keys" data-external>Get a key ↗</a></span>
+        </label>
+        <div class="field-row">
+          <label class="field">
+            <span class="field-label">Chat model</span>
+            <select id="set-model">
+              <option value="claude-sonnet-5">Claude Sonnet 5</option>
+              <option value="claude-opus-4-8">Claude Opus 4.8</option>
+              <option value="claude-haiku-4-5-20251001">Claude Haiku 4.5</option>
+            </select>
+          </label>
+          <label class="field">
+            <span class="field-label">Sync interval (s)</span>
+            <input id="set-poll" type="number" min="15" step="5" />
+          </label>
+        </div>
+        <div class="modal-actions">
+          <span id="modal-status" class="modal-status"></span>
+          <button id="modal-save" class="primary-btn">Save &amp; Sync</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,44 @@
+{
+  "name": "aidektop",
+  "productName": "AI Workspace",
+  "version": "0.1.0",
+  "description": "Fullscreen AI workspace for macOS — GitHub project states, embedded PR view, Claude chat, and auto-updating Vercel live previews.",
+  "main": "electron/main.js",
+  "license": "MIT",
+  "author": "Malte",
+  "scripts": {
+    "start": "electron .",
+    "test": "node --test 'test/*.test.js'",
+    "smoke": "AIDEKTOP_SMOKE=1 electron . --no-sandbox --disable-gpu",
+    "dist": "electron-builder --mac"
+  },
+  "devDependencies": {
+    "electron": "^43.0.0",
+    "electron-builder": "^26.15.3"
+  },
+  "build": {
+    "appId": "app.aidektop.workspace",
+    "productName": "AI Workspace",
+    "directories": {
+      "output": "dist"
+    },
+    "files": [
+      "electron/**",
+      "renderer/**",
+      "package.json"
+    ],
+    "mac": {
+      "category": "public.app-category.developer-tools",
+      "target": [
+        {
+          "target": "dmg",
+          "arch": ["arm64", "x64"]
+        },
+        {
+          "target": "zip",
+          "arch": ["arm64"]
+        }
+      ]
+    }
+  }
+}
