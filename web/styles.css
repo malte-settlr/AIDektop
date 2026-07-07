@@ -161,6 +161,39 @@ body.dragging .preview-frame { pointer-events: none; }
   margin-bottom: 9px;
 }
 .oauth-btn:hover { filter: brightness(0.92); }
+.oauth-btn:disabled { opacity: 0.5; cursor: default; }
+
+.advanced { margin-top: 2px; }
+.advanced summary {
+  font-size: 11px; color: var(--faint);
+  cursor: pointer;
+  padding: 3px 0 7px;
+  list-style-position: inside;
+}
+.advanced summary:hover { color: var(--dim); }
+
+.device-box {
+  border: 1px solid var(--line2);
+  border-radius: 9px;
+  background: var(--bg1);
+  padding: 11px 12px;
+  margin-bottom: 9px;
+  display: flex; flex-direction: column; gap: 8px;
+}
+.device-row { display: flex; align-items: center; gap: 10px; }
+.device-label { font-size: 11px; color: var(--faint); }
+.device-code {
+  font-family: "SF Mono", ui-monospace, Menlo, monospace;
+  font-size: 20px; font-weight: 700; letter-spacing: 3px;
+  color: var(--accent);
+  user-select: text;
+  flex: 1;
+}
+.device-box .oauth-btn { margin-bottom: 0; }
+.device-box .link-btn { font-size: 11px; align-self: flex-start; color: var(--faint); }
+.device-box .link-btn:hover { color: var(--dim); }
+.device-waiting { color: var(--amber) !important; }
+.device-ok { color: var(--green) !important; }
 
 /* ─────────────────── sidebar: cursor agents + linear issues ───────────── */
 

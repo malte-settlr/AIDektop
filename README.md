@@ -43,22 +43,36 @@ npm run web        # → http://localhost:5173/web/   (no dependencies, no build
 Deploying to Vercel works out of the box: the repo is a static site and `api/` becomes
 serverless functions running the same handlers.
 
-### Enable the "Sign in with …" buttons (optional)
+### Signing in — how it uses the sessions Chrome already has
 
-Without any configuration the app works with pasted tokens. To get real OAuth sign-in,
-create OAuth apps and set env vars (locally in `.env.local`, on Vercel in project settings):
+A web page can never read another site's cookies (same-origin policy), so the app can't
+*silently* borrow your github.com session for API calls. But every login flow it offers
+opens **the tool's own page in your browser**, where those existing sessions live — so
+each sign-in is typically a single click, never a password:
 
-| Provider | Create the app at | Callback URL | Env vars |
-|---|---|---|---|
-| GitHub | github.com/settings/developers → OAuth Apps | `<origin>/api/auth/github/callback` | `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET` |
-| Linear | linear.app/settings/api → OAuth applications | `<origin>/api/auth/linear/callback` | `LINEAR_CLIENT_ID`, `LINEAR_CLIENT_SECRET` |
+- **GitHub — "Continue with GitHub".** Two modes, picked automatically:
+  - **Device Flow (default, no secret anywhere):** the app shows a short code and opens
+    `github.com/login/device` — you're already signed in there, so it's confirm-and-done.
+    One-time setup: create an OAuth app (github.com/settings/applications/new), tick
+    **Enable Device Flow**, and provide just its *client ID* — either paste it once in
+    Settings or set `GITHUB_CLIENT_ID` on the server. No client secret is ever used.
+  - **Redirect OAuth (1 click, zero typing):** if `GITHUB_CLIENT_ID` **and**
+    `GITHUB_CLIENT_SECRET` are set (callback `<origin>/api/auth/github/callback`), the
+    button does a classic authorize-redirect instead.
+- **Linear — "Continue with Linear"** (redirect OAuth) when `LINEAR_CLIENT_ID`/`SECRET`
+  are set (callback `<origin>/api/auth/linear/callback`); otherwise the card's button opens
+  **linear.app/settings/api in your signed-in browser** to copy a personal key.
+- **Cursor** has no user OAuth — its real integration auth is an API key. The card's button
+  opens **cursor.com/dashboard in your signed-in browser**; paste the key once. Optionally
+  set `CURSOR_API_KEY` server-side as a shared default.
 
-Cursor needs no OAuth app — paste an API key from **cursor.com/dashboard → Integrations**
-into ⚙ Connections (optionally set `CURSOR_API_KEY` server-side as a shared default).
+Env vars go in `.env.local` locally or Vercel project settings when deployed. Tokens land
+in the browser's localStorage; GitHub/Linear are called directly from the page, Cursor
+through the same-origin `/api/cursor` proxy. Nothing is stored server-side.
 
-The buttons appear automatically when `/api/health` reports the provider as configured.
-Tokens land in the browser's localStorage; GitHub/Linear are called directly from the page,
-Cursor through the same-origin proxy. Nothing is stored server-side.
+And the panes themselves *do* ride on Chrome's sessions: the Vercel preview iframe (and
+any links you open) use your existing logins — e.g. password-protected preview deployments
+work once you've unlocked them in this browser.
 
 ## What the pipeline shows
 

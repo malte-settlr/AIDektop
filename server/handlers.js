@@ -189,6 +189,46 @@ async function authCallback(name, { env, origin, query, cookies }) {
   }
 }
 
+/**
+ * GitHub OAuth Device Flow relay — the "quick actual login".
+ *
+ * Needs only a public client_id (no secret): the user confirms a short code
+ * on github.com's own device page, where their existing browser session is
+ * already signed in, so it's typically a single click. GitHub's device
+ * endpoints have no CORS, hence this same-origin relay.
+ *
+ *   start → POST github.com/login/device/code        {client_id, scope}
+ *   poll  → POST github.com/login/oauth/access_token {client_id, device_code, grant_type}
+ */
+async function githubDevice(step, { env, payload }) {
+  const clientId = payload.clientId || env.GITHUB_CLIENT_ID;
+  if (!clientId) {
+    return json(
+      {
+        error: 'no_client_id',
+        hint: 'Set GITHUB_CLIENT_ID on the server or paste an OAuth app client ID (with Device Flow enabled) in Settings — no secret needed.',
+      },
+      501
+    );
+  }
+  const url = step === 'start' ? 'https://github.com/login/device/code' : 'https://github.com/login/oauth/access_token';
+  const body =
+    step === 'start'
+      ? { client_id: clientId, scope: 'repo read:user' }
+      : { client_id: clientId, device_code: payload.deviceCode, grant_type: 'urn:ietf:params:oauth:grant-type:device_code' };
+  if (step === 'poll' && !payload.deviceCode) return json({ error: 'deviceCode required' }, 400);
+
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', accept: 'application/json' },
+    body: JSON.stringify(body),
+  });
+  const data = await res.json().catch(() => ({}));
+  // pass GitHub's response through verbatim — the client handles
+  // authorization_pending / slow_down / expired_token itself
+  return json(data, res.ok ? 200 : res.status);
+}
+
 /** Same-origin proxy to api.cursor.com (which has no CORS). Only /v0/* passes. */
 async function cursorProxy({ env, method, path, query, headers, body }) {
   if (!/^v0\/[\w\-./?=&%]*$/.test(path) || path.includes('..')) {
@@ -227,10 +267,25 @@ async function handleApi(pathname, { env = process.env, origin, method = 'GET', 
     return json({
       ok: true,
       githubOAuth: providerConfigured('github', env),
+      // the client id is public by design — with it alone, Device Flow works
+      // (no secret anywhere); the secret never leaves the server
+      githubClientId: env.GITHUB_CLIENT_ID || null,
       linearOAuth: providerConfigured('linear', env),
       cursorProxy: true,
       serverCursorKey: !!env.CURSOR_API_KEY,
     });
+  }
+
+  const device = pathname.match(/^\/api\/auth\/github\/device\/(start|poll)$/);
+  if (device) {
+    if (method !== 'POST') return json({ error: 'POST only' }, 405);
+    let payload = {};
+    try {
+      payload = body ? JSON.parse(body) : {};
+    } catch {
+      return json({ error: 'Invalid JSON body' }, 400);
+    }
+    return githubDevice(device[1], { env, payload });
   }
 
   const auth = pathname.match(/^\/api\/auth\/(github|linear)\/(start|callback)$/);

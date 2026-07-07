@@ -950,18 +950,12 @@ function openSettings(onboarding = false) {
   state.modalOpen = true;
   el.onboardingNote.classList.toggle('hidden', !onboarding);
 
-  $('gh-signin').classList.toggle('hidden', !state.health.githubOAuth);
+  // "Continue with GitHub" always shows: redirect OAuth when the server has a
+  // secret, otherwise the secret-less Device Flow (needs only a client id).
   $('linear-signin').classList.toggle('hidden', !state.health.linearOAuth);
-  const ghHint = $('gh-oauth-hint');
-  ghHint.classList.toggle('hidden', state.health.githubOAuth);
-  ghHint.textContent = state.health.githubOAuth
-    ? ''
-    : 'Sign-in button appears when GITHUB_CLIENT_ID/SECRET are configured on the server (see README).';
-  const linHint = $('linear-oauth-hint');
-  linHint.classList.toggle('hidden', state.health.linearOAuth);
-  linHint.textContent = state.health.linearOAuth
-    ? ''
-    : 'Sign-in button appears when LINEAR_CLIENT_ID/SECRET are configured on the server (see README).';
+  const needsClientId = !state.health.githubOAuth && !state.health.githubClientId;
+  $('gh-clientid-box').classList.toggle('hidden', !needsClientId);
+  $('set-gh-clientid').value = state.settings.githubClientId || '';
 
   $('set-github').value = state.settings.githubToken || '';
   $('set-cursor').value = state.settings.cursorKey || '';
@@ -976,7 +970,99 @@ function openSettings(onboarding = false) {
 
 function closeSettings() {
   state.modalOpen = false;
+  deviceStop();
   el.modalBackdrop.classList.add('hidden');
+}
+
+/* ── GitHub Device Flow: login on github.com's own device page, where the
+      browser's existing session makes it a single click. No secret involved. ── */
+
+const device = { timer: null, deviceCode: null, interval: 5, clientId: null };
+
+function deviceStop() {
+  if (device.timer) clearTimeout(device.timer);
+  device.timer = null;
+  device.deviceCode = null;
+  $('gh-device').classList.add('hidden');
+  $('gh-signin').disabled = false;
+}
+
+async function deviceStart() {
+  const typed = $('set-gh-clientid').value.trim();
+  const clientId = state.health.githubClientId || typed || state.settings.githubClientId;
+  if (!clientId) {
+    $('gh-clientid-box').classList.remove('hidden');
+    $('set-gh-clientid').focus();
+    return;
+  }
+  if (typed && typed !== state.settings.githubClientId) {
+    state.settings.githubClientId = typed;
+    localStorage.setItem(LS.settings, JSON.stringify(state.settings));
+  }
+  device.clientId = clientId;
+  $('gh-signin').disabled = true;
+  try {
+    const res = await fetch('/api/auth/github/device/start', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ clientId }),
+    });
+    const data = await res.json();
+    if (!res.ok || !data.device_code) {
+      throw new Error(data.hint || data.error_description || data.error || 'device flow unavailable');
+    }
+    device.deviceCode = data.device_code;
+    device.interval = Math.max(5, Number(data.interval) || 5);
+    $('gh-device-code').textContent = data.user_code || '';
+    $('gh-device-open').dataset.url = data.verification_uri || 'https://github.com/login/device';
+    const st = $('gh-device-status');
+    st.className = 'field-hint device-waiting';
+    st.textContent = "Waiting for you to authorize on github.com — you're already signed in there, so it's one click.";
+    $('gh-device').classList.remove('hidden');
+    devicePoll();
+  } catch (err) {
+    toast('GitHub sign-in failed', err.message, 'bad');
+    deviceStop();
+  }
+}
+
+function devicePoll() {
+  if (!device.deviceCode) return;
+  device.timer = setTimeout(async () => {
+    if (!device.deviceCode) return;
+    try {
+      const res = await fetch('/api/auth/github/device/poll', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ deviceCode: device.deviceCode, clientId: device.clientId }),
+      });
+      const data = await res.json();
+      if (data.access_token) {
+        state.settings.githubToken = data.access_token;
+        state.settings.githubAuthMode = 'oauth-device';
+        localStorage.setItem(LS.settings, JSON.stringify(state.settings));
+        clients();
+        $('set-github').value = data.access_token;
+        const st = $('gh-device-status');
+        st.className = 'field-hint device-ok';
+        st.textContent = 'Connected ✓';
+        toast(' GitHub connected', 'Signed in via your existing github.com session');
+        showIdentities();
+        restartPollTimer();
+        pollNow();
+        setTimeout(deviceStop, 1200);
+        return;
+      }
+      if (data.error === 'slow_down') device.interval += 5;
+      else if (data.error && data.error !== 'authorization_pending') {
+        throw new Error(data.error_description || data.error);
+      }
+      devicePoll();
+    } catch (err) {
+      toast('GitHub sign-in failed', err.message, 'bad');
+      deviceStop();
+    }
+  }, device.interval * 1000);
 }
 
 function bindSettings() {
@@ -994,16 +1080,33 @@ function bindSettings() {
   });
 
   $('gh-signin').addEventListener('click', () => {
-    location.href = '/api/auth/github/start';
+    if (state.health.githubOAuth) location.href = '/api/auth/github/start';
+    else deviceStart();
   });
+  $('gh-device-open').addEventListener('click', (e) => {
+    window.open(e.currentTarget.dataset.url || 'https://github.com/login/device', '_blank', 'noreferrer');
+  });
+  $('gh-device-copy').addEventListener('click', () => {
+    navigator.clipboard?.writeText($('gh-device-code').textContent).catch(() => {});
+  });
+  $('gh-device-cancel').addEventListener('click', deviceStop);
   $('linear-signin').addEventListener('click', () => {
     location.href = '/api/auth/linear/start';
+  });
+  $('cursor-open').addEventListener('click', () => {
+    window.open('https://cursor.com/dashboard', '_blank', 'noreferrer');
+    $('set-cursor').focus();
+  });
+  $('linear-open').addEventListener('click', () => {
+    window.open('https://linear.app/settings/api', '_blank', 'noreferrer');
+    $('set-linear').focus();
   });
 
   $('modal-save').addEventListener('click', () => {
     state.settings = {
       ...state.settings,
       githubToken: $('set-github').value.trim(),
+      githubClientId: $('set-gh-clientid').value.trim(),
       cursorKey: $('set-cursor').value.trim(),
       linearToken: $('set-linear').value.trim(),
       repos: $('set-repos').value

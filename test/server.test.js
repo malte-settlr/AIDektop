@@ -24,6 +24,7 @@ test('health reports which providers are configured', async () => {
   assert.deepEqual(JSON.parse(empty.body), {
     ok: true,
     githubOAuth: false,
+    githubClientId: null,
     linearOAuth: false,
     cursorProxy: true,
     serverCursorKey: false,
@@ -95,6 +96,49 @@ test('linear callback posts form-encoded exchange', async () => {
   assert.match(fetches[0].body, /grant_type=authorization_code/);
   assert.match(fetches[0].body, /code=lcode/);
   assert.match(ok.body, /"linearToken":"lin_oauth_tok"/);
+});
+
+test('health exposes the public client id but never the secret', async () => {
+  const out = await handleApi('/api/health', { env: ENV_FULL, origin: ORIGIN });
+  const body = JSON.parse(out.body);
+  assert.equal(body.githubClientId, 'ghid');
+  assert.ok(!out.body.includes('ghsecret'));
+});
+
+test('github device flow relays start and poll with client id only', async () => {
+  global.fetch = async (url, opts) => {
+    fetches.push({ url, body: JSON.parse(opts.body) });
+    if (/device\/code/.test(url)) {
+      return { ok: true, status: 200, json: async () => ({ device_code: 'dc1', user_code: 'ABCD-1234', verification_uri: 'https://github.com/login/device', interval: 5, expires_in: 900 }) };
+    }
+    return { ok: true, status: 200, json: async () => ({ error: 'authorization_pending' }) };
+  };
+
+  const noId = await handleApi('/api/auth/github/device/start', { env: {}, origin: ORIGIN, method: 'POST', body: '{}' });
+  assert.equal(noId.status, 501);
+
+  const start = await handleApi('/api/auth/github/device/start', {
+    env: {},
+    origin: ORIGIN,
+    method: 'POST',
+    body: JSON.stringify({ clientId: 'user-supplied-id' }),
+  });
+  assert.equal(JSON.parse(start.body).user_code, 'ABCD-1234');
+  assert.equal(fetches[0].url, 'https://github.com/login/device/code');
+  assert.equal(fetches[0].body.client_id, 'user-supplied-id');
+
+  const poll = await handleApi('/api/auth/github/device/poll', {
+    env: ENV_FULL,
+    origin: ORIGIN,
+    method: 'POST',
+    body: JSON.stringify({ deviceCode: 'dc1' }),
+  });
+  assert.equal(JSON.parse(poll.body).error, 'authorization_pending');
+  assert.equal(fetches[1].body.grant_type, 'urn:ietf:params:oauth:grant-type:device_code');
+  assert.equal(fetches[1].body.client_id, 'ghid'); // env id used when none supplied
+
+  const badPoll = await handleApi('/api/auth/github/device/poll', { env: ENV_FULL, origin: ORIGIN, method: 'POST', body: '{}' });
+  assert.equal(badPoll.status, 400);
 });
 
 test('cursor proxy forwards only /v0/*, preferring the caller key over env', async () => {

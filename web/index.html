@@ -113,8 +113,8 @@
           <button id="modal-close" class="icon-btn">✕</button>
         </div>
         <div id="onboarding-note" class="onboarding-note hidden">
-          Welcome! Connect your tools to light up the workspace. Tokens are stored only in this
-          browser's localStorage; GitHub/Linear are called directly, Cursor through this app's own proxy.
+          Welcome! Sign in to each tool below — the flows open the tools' own login pages, so the
+          sessions Chrome already has make them one-click. Tokens stay in this browser's localStorage.
         </div>
 
         <div class="provider">
@@ -122,12 +122,30 @@
             <span class="provider-name"> GitHub</span>
             <span id="gh-identity" class="chip"></span>
           </div>
-          <button id="gh-signin" class="oauth-btn hidden" type="button">Sign in with GitHub</button>
-          <div id="gh-oauth-hint" class="field-hint hidden"></div>
-          <label class="field">
-            <input id="set-github" type="password" placeholder="…or paste a personal access token (repo scope)" autocomplete="off" />
-            <span class="field-hint">Read access to repos, PRs, checks, deployments. <a href="https://github.com/settings/tokens" target="_blank" rel="noreferrer">Create a token ↗</a></span>
-          </label>
+          <button id="gh-signin" class="oauth-btn" type="button">Continue with GitHub</button>
+          <div id="gh-device" class="device-box hidden">
+            <div class="device-row">
+              <span class="device-label">Your code</span>
+              <span id="gh-device-code" class="device-code">····-····</span>
+              <button id="gh-device-copy" class="mini-btn" type="button">copy</button>
+            </div>
+            <button id="gh-device-open" class="oauth-btn" type="button">Open github.com/login/device ↗</button>
+            <div id="gh-device-status" class="field-hint">Enter the code there — you're already signed in to GitHub in this browser, so it's one click.</div>
+            <button id="gh-device-cancel" class="link-btn" type="button">cancel</button>
+          </div>
+          <div id="gh-clientid-box" class="hidden">
+            <label class="field">
+              <input id="set-gh-clientid" type="text" placeholder="OAuth app client ID (one-time, no secret needed)" autocomplete="off" spellcheck="false" />
+              <span class="field-hint">One-time setup: <a href="https://github.com/settings/applications/new" target="_blank" rel="noreferrer">create an OAuth app ↗</a>, tick <b>Enable Device Flow</b>, paste its client ID. The secret stays blank — logins then use GitHub's own device page.</span>
+            </label>
+          </div>
+          <details class="advanced">
+            <summary>Advanced: paste a token instead</summary>
+            <label class="field">
+              <input id="set-github" type="password" placeholder="Personal access token (repo scope)" autocomplete="off" />
+              <span class="field-hint"><a href="https://github.com/settings/tokens" target="_blank" rel="noreferrer">github.com/settings/tokens ↗</a></span>
+            </label>
+          </details>
         </div>
 
         <div class="provider">
@@ -135,9 +153,10 @@
             <span class="provider-name">◇ Cursor</span>
             <span id="cursor-identity" class="chip"></span>
           </div>
+          <button id="cursor-open" class="oauth-btn" type="button">Get key from cursor.com ↗ (you're signed in there)</button>
           <label class="field">
-            <input id="set-cursor" type="password" placeholder="Cursor API key (Background Agents)" autocomplete="off" />
-            <span class="field-hint">Cursor's integration auth is an API key: <a href="https://cursor.com/dashboard" target="_blank" rel="noreferrer">cursor.com/dashboard ↗</a> → Integrations → API Keys. Powers the agent console + pipeline states.</span>
+            <input id="set-cursor" type="password" placeholder="Paste the API key here" autocomplete="off" />
+            <span class="field-hint">Cursor's integration auth is an API key (no OAuth): Dashboard → Integrations → API Keys. Powers the agent console + pipeline states.</span>
           </label>
         </div>
 
@@ -146,11 +165,11 @@
             <span class="provider-name">◐ Linear</span>
             <span id="linear-identity" class="chip"></span>
           </div>
-          <button id="linear-signin" class="oauth-btn hidden" type="button">Sign in with Linear</button>
-          <div id="linear-oauth-hint" class="field-hint hidden"></div>
+          <button id="linear-signin" class="oauth-btn hidden" type="button">Continue with Linear</button>
+          <button id="linear-open" class="oauth-btn" type="button">Get key from linear.app ↗ (you're signed in there)</button>
           <label class="field">
-            <input id="set-linear" type="password" placeholder="…or paste a personal API key (lin_api_…)" autocomplete="off" />
-            <span class="field-hint"><a href="https://linear.app/settings/api" target="_blank" rel="noreferrer">linear.app/settings/api ↗</a> — shows your issues and links them to PRs.</span>
+            <input id="set-linear" type="password" placeholder="Paste the API key here (lin_api_…)" autocomplete="off" />
+            <span class="field-hint">Settings → Security &amp; access → API keys. Shows your issues and links them to PRs.</span>
           </label>
         </div>
 
