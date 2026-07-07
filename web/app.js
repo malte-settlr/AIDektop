@@ -1,13 +1,15 @@
 'use strict';
 
 /* AI Workspace — web version.
- * Same wireframe as the Mac app, but everything runs in the browser:
- *  - GitHub + Claude APIs are called directly from the page (CORS-enabled)
- *  - the PR pane is rendered natively from the API (github.com can't be iframed)
- *  - the Vercel preview is a real <iframe> (previews usually allow embedding)
- * Settings and chat history live in localStorage. */
+ * Wireframe 1a in the browser, wired to the tools' real APIs:
+ *  - GitHub: OAuth sign-in (via /api/auth/github) or PAT; REST called directly
+ *  - Cursor: Background Agents API key, proxied through same-origin /api/cursor
+ *    (api.cursor.com has no CORS) — powers the agent console + pipeline states
+ *  - Linear: OAuth sign-in (via /api/auth/linear) or personal key; GraphQL
+ *    called directly (CORS-enabled) — my issues + PR↔issue linking
+ * The Vercel preview is an <iframe> that follows new deployments. */
 
-/* global GitHubCore, ClaudeCore */
+/* global GitHubCore, LinearCore, CursorCore */
 
 const $ = (id) => document.getElementById(id);
 
@@ -17,21 +19,22 @@ const el = {
   projCount: $('proj-count'),
   projectList: $('project-list'),
   connGithub: $('conn-github'),
-  connClaude: $('conn-claude'),
+  connCursor: $('conn-cursor'),
+  connLinear: $('conn-linear'),
   rateInfo: $('rate-info'),
   prPanel: $('pr-panel'),
   prLoading: $('pr-loading'),
   prpTabs: $('prp-tabs'),
   prSurface: $('pr-surface'),
-  previewSurface: $('preview-surface'),
   previewPlaceholder: $('preview-placeholder'),
   previewFrame: $('preview-frame'),
   previewStatus: $('preview-status'),
+  agentStatus: $('agent-status'),
+  agentOpen: $('agent-open'),
   chatContext: $('chat-context'),
   chatLog: $('chat-log'),
   chatInput: $('chat-input'),
   chatSend: $('chat-send'),
-  chatStop: $('chat-stop'),
   composer: $('composer'),
   toasts: $('toasts'),
   modalBackdrop: $('modal-backdrop'),
@@ -44,7 +47,6 @@ const el = {
 
 const LS = {
   settings: 'aidektop.web.settings',
-  chats: 'aidektop.web.chats',
   selected: 'aidektop.web.selected',
   layout: 'aidektop.web.layout',
 };
@@ -60,26 +62,32 @@ const readLS = (key, fallback) => {
 const state = {
   settings: readLS(LS.settings, {
     githubToken: '',
-    anthropicApiKey: '',
-    claudeModel: 'claude-sonnet-5',
+    cursorKey: '',
+    linearToken: '',
     repos: [],
     pollSeconds: 45,
     enrichTtlSeconds: 150,
   }),
+  health: { githubOAuth: false, linearOAuth: false },
   data: null,
+  agents: [],
+  issues: [],
+  providerErr: { github: null, cursor: null, linear: null },
   selectedKey: null,
   selectedPr: null,
   activeTab: 'overview',
-  chat: { chatKey: null, messages: [], streaming: false },
+  console: { agentId: null, convo: [], pending: [], busy: false },
   modalOpen: false,
 };
 
 let gh = null;
+let cursor = null;
+let linear = null;
 let pollTimer = null;
 let polling = false;
-let chatAbort = null;
 const lastDeployKeyByPr = new Map();
-const panelCache = new Map(); // `${key}@${sha}` -> { detail, checks, comments, diff }
+const lastAgentStatus = new Map();
+const panelCache = new Map();
 
 /* ────────────────────────────────── helpers ─────────────────────────────── */
 
@@ -115,7 +123,7 @@ function md(text) {
   const blocks = [];
   let t = String(text).replace(/```(\w*)\n?([\s\S]*?)(```|$)/g, (_m, _lang, code) => {
     blocks.push(`<pre><code>${esc(code.replace(/\n$/, ''))}</code></pre>`);
-    return `\u0000${blocks.length - 1}\u0000`;
+    return `@@CB${blocks.length - 1}@@`;
   });
   t = esc(t);
   t = t.replace(/`([^`\n]+)`/g, '<code>$1</code>');
@@ -129,7 +137,7 @@ function md(text) {
     .split(/\n{2,}/)
     .map((p) => `<p>${p.replace(/\n/g, '<br>')}</p>`)
     .join('');
-  return html.replace(/\u0000(\d+)\u0000/g, (_m, i) => blocks[Number(i)] || '');
+  return html.replace(/@@CB(\d+)@@/g, (_m, i) => blocks[Number(i)] || '');
 }
 
 function toast(title, sub, kind = 'ok') {
@@ -145,36 +153,67 @@ function toast(title, sub, kind = 'ok') {
 /* ─────────────────────────────────── polling ────────────────────────────── */
 
 let lastSyncAt = null;
-let lastSyncError = null;
+const lastErrToast = { github: null, cursor: null, linear: null };
+
+function clients() {
+  const s = state.settings;
+  if (s.githubToken && (!gh || gh.token !== s.githubToken)) gh = new GitHubCore(s.githubToken);
+  if (!s.githubToken) gh = null;
+  if (s.cursorKey && (!cursor || cursor.key !== s.cursorKey)) cursor = new CursorCore(s.cursorKey);
+  if (!s.cursorKey) cursor = null;
+  if (s.linearToken && (!linear || linear.token !== s.linearToken)) linear = new LinearCore(s.linearToken);
+  if (!s.linearToken) linear = null;
+}
 
 async function pollNow() {
   if (polling) return;
   polling = true;
   try {
+    clients();
     const s = state.settings;
-    if (!s.githubToken || !s.repos.length) {
-      handleProjects({ configured: false, repos: [], rateLimit: null, generatedAt: Date.now() });
-      return;
-    }
-    if (!gh || gh.token !== s.githubToken) gh = new GitHubCore(s.githubToken);
-    const payload = await gh.pollRepos(s.repos, {
-      selectedKey: state.selectedKey,
-      ttlMs: (s.enrichTtlSeconds || 150) * 1000,
-    });
-    payload.configured = true;
+    const configured = !!(s.githubToken && s.repos.length);
+
+    const [ghRes, agentsRes, issuesRes] = await Promise.allSettled([
+      configured
+        ? gh.pollRepos(s.repos, { selectedKey: state.selectedKey, ttlMs: (s.enrichTtlSeconds || 150) * 1000 })
+        : Promise.resolve(null),
+      cursor ? cursor.listAgents() : Promise.resolve(null),
+      linear ? linear.myIssues() : Promise.resolve(null),
+    ]);
+
+    state.providerErr.github = ghRes.status === 'rejected' ? ghRes.reason?.message || 'GitHub error' : null;
+    state.providerErr.cursor = agentsRes.status === 'rejected' ? agentsRes.reason?.message || 'Cursor error' : null;
+    state.providerErr.linear = issuesRes.status === 'rejected' ? issuesRes.reason?.message || 'Linear error' : null;
+
+    state.agents = agentsRes.status === 'fulfilled' && agentsRes.value ? agentsRes.value.filter(Boolean) : state.agents;
+    state.issues = issuesRes.status === 'fulfilled' && issuesRes.value ? issuesRes.value : state.issues;
+
+    const payload =
+      ghRes.status === 'fulfilled' && ghRes.value
+        ? { ...ghRes.value, configured: true }
+        : { configured, repos: state.data?.repos || [], rateLimit: gh?.rateLimit || null, error: state.providerErr.github };
     payload.generatedAt = Date.now();
+
+    decoratePrs(payload);
     handlePreviewAutoUpdate(payload);
+    handleAgentTransitions();
     handleProjects(payload);
-  } catch (err) {
-    handleProjects({
-      configured: true,
-      error: String(err.message || err),
-      repos: state.data?.repos || [],
-      rateLimit: gh?.rateLimit || null,
-      generatedAt: Date.now(),
-    });
+    await refreshConsole();
   } finally {
     polling = false;
+  }
+}
+
+/** Attach the matching Cursor agent + linked Linear issue to every PR. */
+function decoratePrs(payload) {
+  for (const repo of payload.repos || []) {
+    for (const pr of repo.prs || []) {
+      pr.agent = CursorCore.agentForPr(state.agents, pr);
+      pr.linearRef = LinearCore.issueRefFrom(pr.branch, pr.title);
+      pr.linearIssue = pr.linearRef
+        ? state.issues.find((i) => i.identifier === pr.linearRef) || pr.linearIssue || null
+        : null;
+    }
   }
 }
 
@@ -190,12 +229,17 @@ function handleProjects(payload) {
   state.data = payload;
   lastSyncAt = payload.generatedAt || Date.now();
 
-  el.connGithub.className = `conn-dot ${payload.error ? 'err' : payload.configured ? '' : 'off'}`;
+  el.connGithub.className = `conn-dot ${state.providerErr.github ? 'err' : state.settings.githubToken ? '' : 'off'}`;
+  el.connCursor.className = `conn-dot ${state.providerErr.cursor ? 'err' : state.settings.cursorKey ? '' : 'off'}`;
+  el.connLinear.className = `conn-dot ${state.providerErr.linear ? 'err' : state.settings.linearToken ? '' : 'off'}`;
   el.rateInfo.textContent = payload.rateLimit ? `${payload.rateLimit.remaining} left` : '';
   updateSyncLabel();
 
-  if (payload.error && payload.error !== lastSyncError) toast('GitHub sync problem', payload.error, 'bad');
-  lastSyncError = payload.error || null;
+  for (const [prov, label] of [['github', 'GitHub'], ['cursor', 'Cursor'], ['linear', 'Linear']]) {
+    const err = state.providerErr[prov];
+    if (err && err !== lastErrToast[prov]) toast(`${label} sync problem`, err, 'bad');
+    lastErrToast[prov] = err;
+  }
 
   if (state.selectedKey) {
     const fresh = findPr(state.selectedKey);
@@ -203,7 +247,8 @@ function handleProjects(payload) {
       const shaChanged = state.selectedPr && fresh.headSha !== state.selectedPr.headSha;
       state.selectedPr = fresh;
       renderContext();
-      if (shaChanged) renderPanel(); // new commits → refresh the PR panel
+      if (shaChanged) renderPanel();
+      if (fresh.linearRef && !fresh.linearIssue) resolveLinkedIssue(fresh);
     } else {
       state.selectedPr = null;
       state.selectedKey = null;
@@ -219,9 +264,19 @@ function handleProjects(payload) {
     let pick = saved && findPr(saved) ? saved : null;
     if (!pick) {
       const all = (payload.repos || []).flatMap((r) => r.prs || []);
-      pick = (all.find((pr) => pr.claude?.involved) || all[0])?.key || null;
+      pick = (all.find((pr) => pr.agent) || all[0])?.key || null;
     }
     if (pick) selectPR(pick);
+  }
+}
+
+async function resolveLinkedIssue(pr) {
+  if (!linear || !pr.linearRef) return;
+  const issue = await linear.issue(pr.linearRef);
+  if (issue && state.selectedPr?.key === pr.key) {
+    pr.linearIssue = issue;
+    renderSidebar();
+    if (state.activeTab === 'overview') renderPanel();
   }
 }
 
@@ -231,7 +286,7 @@ function updateSyncLabel() {
 }
 setInterval(updateSyncLabel, 5000);
 
-/* ─────────────── preview auto-update (new Vercel deployments) ───────────── */
+/* ─────────────── preview auto-update + agent transitions ────────────────── */
 
 function handlePreviewAutoUpdate(payload) {
   for (const repo of payload.repos || []) {
@@ -242,13 +297,21 @@ function handlePreviewAutoUpdate(payload) {
       if (!cur || cur === prev) continue;
       if (pr.key === state.selectedKey) {
         loadPreviewFrame(pr.preview.url);
-        if (prev !== undefined) {
-          toast('▲ New preview deployed', `${pr.title} · ${pr.headShaShort}`);
-        }
+        if (prev !== undefined) toast('▲ New preview deployed', `${pr.title} · ${pr.headShaShort}`);
       } else if (prev !== undefined) {
         toast('▲ New preview deployed', `${pr.title} · ${pr.headShaShort} (background project)`);
       }
     }
+  }
+}
+
+function handleAgentTransitions() {
+  for (const a of state.agents) {
+    const prev = lastAgentStatus.get(a.id);
+    lastAgentStatus.set(a.id, a.status);
+    if (prev === undefined || prev === a.status) continue;
+    if (a.status === 'done') toast('◇ Cursor agent finished', a.name || a.branchName || a.id);
+    else if (a.status === 'error') toast('◇ Cursor agent failed', a.name || a.branchName || a.id, 'bad');
   }
 }
 
@@ -258,7 +321,6 @@ function loadPreviewFrame(url) {
     el.previewFrame.removeAttribute('src');
     return;
   }
-  // recreate the iframe to force a clean reload even for identical URLs
   const fresh = el.previewFrame.cloneNode(false);
   fresh.classList.remove('hidden');
   fresh.src = url;
@@ -274,12 +336,13 @@ function pill(cls, label, { pulse = false, title = '' } = {}) {
 
 function pillsFor(pr) {
   const pills = [];
-  if (pr.claude?.involved) {
-    pills.push(
-      pr.claude.state === 'working'
-        ? pill('claude', 'Claude · working', { pulse: true, title: 'Claude Code session in progress (draft PR)' })
-        : pill('claude', 'Claude ✓', { title: 'Built by a Claude Code session' })
-    );
+  if (pr.agent) {
+    const a = pr.agent;
+    if (a.status === 'working' || a.status === 'starting') pills.push(pill('claude', 'Cursor · working', { pulse: true, title: a.name }));
+    else if (a.status === 'error') pills.push(pill('bad', 'Cursor ✗', { title: a.name }));
+    else pills.push(pill('claude', 'Cursor ✓', { title: a.name }));
+  } else if (/^(claude|cursor|agent)\//i.test(pr.branch)) {
+    pills.push(pill('claude', 'agent', { title: 'Agent-created branch' }));
   } else if (pr.draft) {
     pills.push(pill('', 'draft'));
   }
@@ -300,54 +363,115 @@ function pillsFor(pr) {
   else if (pr.review === 'changes') pills.push(pill('bad', '± changes'));
   else if (pr.review === 'commented') pills.push(pill('info', '💬 review'));
 
+  if (pr.linearRef) pills.push(pill('info', pr.linearRef, { title: pr.linearIssue ? `${pr.linearIssue.title} — ${pr.linearIssue.state.name}` : 'Linked Linear issue' }));
+
   return pills.join('');
+}
+
+function agentRowHtml(a) {
+  const sub = [a.repoFullName, a.branchName || a.sourceRef].filter(Boolean).join(' · ');
+  return `
+    <button class="agent-row" data-agent="${esc(a.id)}" title="${esc(a.summary || a.name)}">
+      <span class="row-dot ${a.status}"></span>
+      <span class="row-main">
+        <span class="row-title">${esc(a.name || a.summary || a.id)}</span>
+        <span class="row-sub">${esc(sub || a.status)}</span>
+      </span>
+      <span class="row-id">${esc(a.status)}</span>
+    </button>`;
+}
+
+/* CSP blocks style="" attributes — colors are applied via CSSOM after render */
+function applyDotColors(root) {
+  for (const dot of root.querySelectorAll('[data-dot-color]')) dot.style.background = dot.dataset.dotColor;
+}
+
+function issueRowHtml(i) {
+  return `
+    <button class="issue-row" data-issue="${esc(i.url)}" title="${esc(i.title)}">
+      <span class="row-dot" data-dot-color="${esc(i.state.color)}"></span>
+      <span class="row-main">
+        <span class="row-title">${esc(i.title)}</span>
+        <span class="row-sub">${esc(i.state.name)}${i.project ? ` · ${esc(i.project)}` : ''}</span>
+      </span>
+      <span class="row-id">${esc(i.identifier)}</span>
+    </button>`;
 }
 
 function renderSidebar() {
   const data = state.data;
   if (!data) return;
+  const s = state.settings;
+
+  let html = '';
+  let total = 0;
 
   if (!data.configured) {
-    el.projectList.innerHTML = `
+    html += `
       <div class="side-empty">
         Connect GitHub to see your projects, pull requests and live states here.<br><br>
-        <button class="link-btn" id="side-open-settings">Open Settings →</button>
+        <button class="link-btn" id="side-open-settings">Open Connections →</button>
       </div>`;
-    $('side-open-settings')?.addEventListener('click', () => openSettings(true));
-    el.projCount.textContent = '';
-    return;
-  }
-
-  let total = 0;
-  const groups = (data.repos || []).map((repo) => {
-    const prs = repo.prs || [];
-    total += prs.length;
-    const cards = prs
-      .map((pr) => {
-        const active = pr.key === state.selectedKey ? ' active' : '';
+  } else {
+    html += (data.repos || [])
+      .map((repo) => {
+        const prs = repo.prs || [];
+        total += prs.length;
+        const cards = prs
+          .map((pr) => {
+            const active = pr.key === state.selectedKey ? ' active' : '';
+            return `
+              <button class="pr-card${active}" data-key="${esc(pr.key)}">
+                <div class="pr-title">${esc(pr.title)}</div>
+                <div class="pr-meta">#${pr.number} · <span class="branch">${esc(pr.branch)}</span> · ${timeAgo(pr.updatedAt)}</div>
+                <div class="pill-row">${pillsFor(pr)}</div>
+              </button>`;
+          })
+          .join('');
         return `
-          <button class="pr-card${active}" data-key="${esc(pr.key)}">
-            <div class="pr-title">${esc(pr.title)}</div>
-            <div class="pr-meta">#${pr.number} · <span class="branch">${esc(pr.branch)}</span> · ${timeAgo(pr.updatedAt)}</div>
-            <div class="pill-row">${pillsFor(pr)}</div>
-          </button>`;
+          <div class="repo-group">
+            <div class="repo-label" title="${esc(repo.fullName)}">▸ ${esc(repo.fullName)}${repo.error ? ` <span class="err">· ${esc(repo.error)}</span>` : ''}</div>
+            ${cards || (repo.error ? '' : '<div class="repo-empty">no open PRs</div>')}
+          </div>`;
       })
       .join('');
-    return `
-      <div class="repo-group">
-        <div class="repo-label" title="${esc(repo.fullName)}">▸ ${esc(repo.fullName)}${repo.error ? ` <span class="err">· ${esc(repo.error)}</span>` : ''}</div>
-        ${cards || (repo.error ? '' : '<div class="repo-empty">no open PRs</div>')}
-      </div>`;
-  });
+  }
 
-  el.projectList.innerHTML =
-    groups.join('') ||
-    '<div class="side-empty">No repositories configured yet.<br><br><button class="link-btn" id="side-open-settings">Open Settings →</button></div>';
-  $('side-open-settings')?.addEventListener('click', () => openSettings(false));
+  if (s.cursorKey) {
+    const agents = state.agents.slice(0, 8);
+    html += `<div class="side-sub">◇ Cursor agents</div>`;
+    html += agents.length
+      ? agents.map(agentRowHtml).join('')
+      : `<div class="repo-empty">${state.providerErr.cursor ? esc(state.providerErr.cursor) : 'no agents yet'}</div>`;
+  }
+
+  if (s.linearToken) {
+    const issues = state.issues.slice(0, 8);
+    html += `<div class="side-sub">◐ Linear · my issues</div>`;
+    html += issues.length
+      ? issues.map(issueRowHtml).join('')
+      : `<div class="repo-empty">${state.providerErr.linear ? esc(state.providerErr.linear) : 'no open issues'}</div>`;
+  }
+
+  el.projectList.innerHTML = html || '<div class="side-empty">Nothing connected yet.</div>';
+  applyDotColors(el.projectList);
   el.projCount.textContent = total ? String(total) : '';
 
+  $('side-open-settings')?.addEventListener('click', () => openSettings(true));
   for (const card of el.projectList.querySelectorAll('.pr-card')) {
     card.addEventListener('click', () => selectPR(card.dataset.key));
+  }
+  for (const row of el.projectList.querySelectorAll('.agent-row')) {
+    row.addEventListener('click', () => {
+      const a = state.agents.find((x) => x.id === row.dataset.agent);
+      if (!a) return;
+      const pr = (state.data?.repos || []).flatMap((r) => r.prs || []).find((p) => p.agent?.id === a.id);
+      if (pr) selectPR(pr.key);
+      else if (a.prUrl || a.url) window.open(a.prUrl || a.url, '_blank', 'noreferrer');
+    });
+  }
+  for (const row of el.projectList.querySelectorAll('.issue-row')) {
+    row.addEventListener('click', () => window.open(row.dataset.issue, '_blank', 'noreferrer'));
   }
 }
 
@@ -362,13 +486,11 @@ function selectPR(key) {
   renderSidebar();
   renderContext();
   renderPanel();
-  loadChatHistory();
-  updatePreviewOnSelect(pr);
-}
-
-function updatePreviewOnSelect(pr) {
-  if (pr.preview?.url) loadPreviewFrame(pr.preview.url);
-  else loadPreviewFrame(null);
+  state.console = { agentId: pr.agent?.id || null, convo: [], pending: [], busy: false };
+  renderConsole();
+  refreshConsole();
+  if (pr.linearRef && !pr.linearIssue) resolveLinkedIssue(pr);
+  loadPreviewFrame(pr.preview?.url || null);
 }
 
 function renderContext() {
@@ -381,7 +503,7 @@ function renderContext() {
     return;
   }
   el.crumb.innerHTML = `<b>${esc(pr.repo)}</b> · #${pr.number} · ${esc(pr.title)}`;
-  el.chatContext.textContent = `PR #${pr.number} · ${pr.repo}`;
+  el.chatContext.textContent = `PR #${pr.number} · ${pr.branch}`;
   el.chatContext.title = pr.title;
 
   const p = pr.preview || { state: 'none' };
@@ -428,12 +550,6 @@ function renderPreviewPlaceholder(p) {
 
 /* ─────────────────────────────── native PR panel ────────────────────────── */
 
-async function panelData(pr) {
-  const cacheKey = `${pr.key}@${pr.headSha}`;
-  if (!panelCache.has(cacheKey)) panelCache.set(cacheKey, {});
-  return { cacheKey, cache: panelCache.get(cacheKey) };
-}
-
 async function renderPanel() {
   const pr = state.selectedPr;
   if (!pr) {
@@ -446,9 +562,28 @@ async function renderPanel() {
     return;
   }
 
-  const { cache } = await panelData(pr);
+  const cacheKey = `${pr.key}@${pr.headSha}`;
+  if (!panelCache.has(cacheKey)) panelCache.set(cacheKey, {});
+  const cache = panelCache.get(cacheKey);
   const tab = state.activeTab;
   el.prLoading.classList.remove('hidden');
+
+  const linkedIssue = pr.linearIssue
+    ? `<div class="prp-section">
+        <div class="prp-section-title">Linked Linear issue</div>
+        <div class="check-row">
+          <span class="row-dot" data-dot-color="${esc(pr.linearIssue.state.color)}"></span>
+          <span class="check-name"><b>${esc(pr.linearIssue.identifier)}</b> · ${esc(pr.linearIssue.title)}</span>
+          <span class="check-conc">${esc(pr.linearIssue.state.name)}</span>
+          <a class="mini-btn" href="${esc(pr.linearIssue.url)}" target="_blank" rel="noreferrer">open ↗</a>
+        </div>
+      </div>`
+    : pr.linearRef
+      ? `<div class="prp-section">
+          <div class="prp-section-title">Linked Linear issue</div>
+          <div class="prp-empty">${esc(pr.linearRef)} ${state.settings.linearToken ? '(loading…)' : '(connect Linear to resolve)'}</div>
+        </div>`
+      : '';
 
   const head = `
     <div class="prp-head">
@@ -466,9 +601,7 @@ async function renderPanel() {
   let body = '';
   try {
     if (tab === 'overview') {
-      if (!cache.detail) {
-        cache.detail = await gh.api(`/repos/${pr.owner}/${pr.name}/pulls/${pr.number}`);
-      }
+      if (!cache.detail) cache.detail = await gh.api(`/repos/${pr.owner}/${pr.name}/pulls/${pr.number}`);
       if (!cache.checkRuns) {
         cache.checkRuns = (await gh.api(`/repos/${pr.owner}/${pr.name}/commits/${pr.headSha}/check-runs?per_page=50`).catch(() => null))?.check_runs || [];
       }
@@ -492,6 +625,7 @@ async function renderPanel() {
             <div class="stat-chip"><b>${esc(pr.headShaShort)}</b>head commit</div>
           </div>
         </div>
+        ${linkedIssue}
         <div class="prp-section">
           <div class="prp-section-title">Description</div>
           <div class="prp-desc">${d.body ? md(d.body) : '<span class="prp-empty">No description provided.</span>'}</div>
@@ -501,9 +635,7 @@ async function renderPanel() {
           ${checksHtml}
         </div>`;
     } else if (tab === 'diff') {
-      if (cache.diff == null) {
-        cache.diff = await gh.prDiff(pr.owner, pr.name, pr.number, 120000);
-      }
+      if (cache.diff == null) cache.diff = await gh.prDiff(pr.owner, pr.name, pr.number, 120000);
       body = `
         <div class="prp-section">
           <div class="diff-wrap">${renderDiff(cache.diff)}</div>
@@ -524,7 +656,7 @@ async function renderPanel() {
                 </div>`;
             })
             .join('')
-        : '<div class="prp-empty" style="padding:8px 2px">No comments yet.</div>';
+        : '<div class="prp-empty pad">No comments yet.</div>';
       body = `<div class="prp-section">${body}</div>`;
     }
   } catch (err) {
@@ -532,9 +664,9 @@ async function renderPanel() {
   }
 
   el.prLoading.classList.add('hidden');
-  // the selection may have changed while we were fetching
   if (state.selectedPr?.key !== pr.key || state.activeTab !== tab) return;
   el.prPanel.innerHTML = `${head}<div class="prp-body">${body}</div>`;
+  applyDotColors(el.prPanel);
 }
 
 function renderDiff(diffText) {
@@ -555,148 +687,156 @@ function renderDiff(diffText) {
   return out.join('');
 }
 
-/* ─────────────────────────────────── chat ───────────────────────────────── */
+/* ─────────────────────────── Cursor agent console ───────────────────────── */
 
-let streamBuf = '';
-let streamRaf = 0;
+/** Sync the console with the selected PR's agent: status chip + conversation. */
+async function refreshConsole() {
+  const pr = state.selectedPr;
+  const agent = pr?.agent || null;
 
-const chatKeyFor = () => state.selectedKey || '_global';
+  if (agent && state.console.agentId !== agent.id) {
+    state.console = { agentId: agent.id, convo: [], pending: [], busy: false };
+  }
+  if (!agent && state.console.agentId) {
+    state.console = { agentId: null, convo: [], pending: [], busy: false };
+  }
+  renderConsole();
 
-function readChats() {
-  try {
-    return JSON.parse(localStorage.getItem(LS.chats) || '{}');
-  } catch {
-    return {};
+  if (agent && cursor) {
+    try {
+      const convo = await cursor.conversation(agent.id);
+      if (state.console.agentId === agent.id) {
+        // drop optimistic followups that now appear in the server conversation
+        state.console.pending = state.console.pending.filter(
+          (p) => !convo.some((m) => m.role === 'user' && m.text === p.text)
+        );
+        state.console.convo = convo;
+        renderConsole();
+      }
+    } catch {
+      // conversation may not be available while the agent is starting
+    }
   }
 }
 
-function persistChat(chatKey, messages) {
-  const all = readChats();
-  all[chatKey] = messages.slice(-40).map(({ role, content, display }) => ({ role, content, ...(display ? { display } : {}) }));
-  const keys = Object.keys(all);
-  if (keys.length > 25) delete all[keys[0]];
-  localStorage.setItem(LS.chats, JSON.stringify(all));
-}
-
-function loadChatHistory() {
-  const chatKey = chatKeyFor();
-  const messages = (readChats()[chatKey] || []).map((m) => ({ ...m }));
-  state.chat = { chatKey, messages, streaming: false };
-  renderChat();
-}
-
-function chatAtBottom() {
-  return el.chatLog.scrollHeight - el.chatLog.scrollTop - el.chatLog.clientHeight < 60;
-}
-
-function renderChat() {
-  const { messages, streaming } = state.chat;
-  if (!messages.length) {
-    el.chatLog.innerHTML = `<div class="chat-empty">Ask Claude about the selected project — it knows the PR, branch, CI and preview state.<br>Try <b>Summarize PR</b> to get a diff-aware overview.</div>`;
+function agentStatusChip(agent) {
+  el.agentStatus.className = 'chip';
+  el.agentOpen.classList.toggle('hidden', !(agent && (agent.url || agent.prUrl)));
+  if (!agent) {
+    el.agentStatus.textContent = state.settings.cursorKey ? 'no agent on this branch' : '';
+    return;
+  }
+  if (agent.status === 'working' || agent.status === 'starting') {
+    el.agentStatus.classList.add('warn');
+    el.agentStatus.textContent = `◇ ${agent.status}…`;
+  } else if (agent.status === 'done') {
+    el.agentStatus.classList.add('ok');
+    el.agentStatus.textContent = '◇ finished';
+  } else if (agent.status === 'error') {
+    el.agentStatus.classList.add('bad');
+    el.agentStatus.textContent = '◇ failed';
   } else {
-    el.chatLog.innerHTML = messages
-      .map((m, i) => {
-        const last = i === messages.length - 1;
-        const cls = m.role === 'user' ? 'user' : m.error ? 'assistant error' : 'assistant';
-        const who = m.role === 'user' ? 'You' : 'Claude';
-        const stream = streaming && last && m.role === 'assistant' && !m.error;
-        return `<div class="msg ${cls}"><span class="who">${who}</span><div class="bubble${stream ? ' streaming' : ''}">${md(m.display || m.content)}</div></div>`;
-      })
-      .join('');
+    el.agentStatus.textContent = `◇ ${agent.status}`;
   }
-  el.chatLog.scrollTop = el.chatLog.scrollHeight;
-  el.chatSend.classList.toggle('hidden', streaming);
-  el.chatStop.classList.toggle('hidden', !streaming);
 }
 
-function appendStream(text) {
-  streamBuf += text;
-  if (streamRaf) return;
-  streamRaf = requestAnimationFrame(() => {
-    streamRaf = 0;
-    if (!state.chat.streaming) return; // stream already finalized — the final renderChat owns the DOM
-    const last = state.chat.messages[state.chat.messages.length - 1];
-    if (!last || last.role !== 'assistant') return;
-    last.content = streamBuf;
-    const bubble = el.chatLog.querySelector('.msg:last-child .bubble');
-    const stick = chatAtBottom();
-    if (bubble) bubble.innerHTML = md(last.content);
-    if (stick) el.chatLog.scrollTop = el.chatLog.scrollHeight;
-  });
-}
+function renderConsole() {
+  const pr = state.selectedPr;
+  const agent = pr?.agent || null;
+  agentStatusChip(agent);
 
-async function sendChat(text, includeDiff = false) {
-  const trimmed = String(text || '').trim();
-  if (!trimmed || state.chat.streaming) return;
-  const s = state.settings;
-  if (!s.anthropicApiKey) {
-    state.chat.messages.push({ role: 'assistant', content: 'Add your Claude API key in Settings (⚙) to enable chat.', error: true });
-    renderChat();
+  if (!state.settings.cursorKey) {
+    el.chatLog.innerHTML = `
+      <div class="launch-hint">
+        <b>Connect Cursor</b> to drive background agents from here.<br>
+        Add your API key in ⚙ Connections — created at cursor.com/dashboard → Integrations.
+      </div>`;
+    el.chatInput.placeholder = 'Connect Cursor in Settings first…';
     return;
   }
 
-  const pr = state.selectedPr;
-  const chatKey = chatKeyFor();
-  const messages = state.chat.messages;
-
-  let content = trimmed;
-  let display = null;
-  if (includeDiff && pr && gh) {
-    try {
-      const diff = await gh.prDiff(pr.owner, pr.name, pr.number);
-      content = `${trimmed}\n\nHere is the current diff of PR #${pr.number} (${pr.repo}):\n\n\`\`\`diff\n${diff}\n\`\`\``;
-      display = `${trimmed}\n\n📎 PR diff attached`;
-    } catch (err) {
-      display = `${trimmed}\n\n⚠️ Could not fetch the diff: ${err.message}`;
-    }
+  if (!pr) {
+    el.chatLog.innerHTML = `<div class="chat-empty">Select a project to see its Cursor agent — or launch one on a PR branch.</div>`;
+    el.chatInput.placeholder = 'Select a project first…';
+    return;
   }
 
-  messages.push({ role: 'user', content, ...(display ? { display } : {}) });
-  messages.push({ role: 'assistant', content: '' });
-  state.chat.streaming = true;
-  streamBuf = '';
-  renderChat();
-
-  chatAbort?.abort();
-  chatAbort = new AbortController();
-
-  try {
-    const full = await ClaudeCore.streamChat({
-      apiKey: s.anthropicApiKey,
-      model: s.claudeModel || 'claude-sonnet-5',
-      system: ClaudeCore.buildSystem(pr),
-      messages: messages.slice(0, -1).slice(-24).map(({ role, content: c }) => ({ role, content: c })),
-      signal: chatAbort.signal,
-      onDelta: appendStream,
-    });
-    messages[messages.length - 1].content = full;
-  } catch (err) {
-    const last = messages[messages.length - 1];
-    if (err?.name === 'AbortError') {
-      if (streamBuf) last.content = streamBuf;
-      else messages.pop();
-    } else {
-      last.content = last.content ? `${last.content}\n\n⚠️ ${err.message}` : `⚠️ ${err.message}`;
-      last.error = !streamBuf;
-    }
+  if (!agent) {
+    el.chatLog.innerHTML = `
+      <div class="launch-hint">
+        No Cursor agent is working on <b>${esc(pr.branch)}</b> yet.<br>
+        Describe a task below and press ⏎ — it launches a background agent on
+        <b>${esc(pr.repo)}</b>@<b>${esc(pr.branch)}</b> that pushes commits to this PR.
+      </div>`;
+    el.chatInput.placeholder = `Launch a Cursor agent on ${pr.branch}…  (⏎ to launch)`;
+    return;
   }
-  state.chat.streaming = false;
-  if (streamRaf) {
-    cancelAnimationFrame(streamRaf);
-    streamRaf = 0;
+
+  el.chatInput.placeholder = 'Send a follow-up to this agent…  (⏎ send · ⇧⏎ newline)';
+  const messages = [...state.console.convo, ...state.console.pending.map((p) => ({ role: 'user', text: p.text, pending: true }))];
+  if (!messages.length) {
+    el.chatLog.innerHTML = `
+      <div class="chat-empty">${agent.summary ? md(agent.summary) : `Agent <b>${esc(agent.name || agent.id)}</b> is ${esc(agent.status)} — conversation will appear here.`}</div>`;
+    return;
   }
-  streamBuf = '';
-  if (chatKey === chatKeyFor()) renderChat();
-  persistChat(chatKey, messages);
+  el.chatLog.innerHTML = messages
+    .map((m) => {
+      const who = m.role === 'user' ? 'You' : 'Cursor';
+      const cls = m.role === 'user' ? 'user' : 'assistant';
+      return `<div class="msg ${cls}"><span class="who ${cls === 'assistant' ? 'cursor' : ''}">${who}${m.pending ? ' · sending…' : ''}</span><div class="bubble">${md(m.text)}</div></div>`;
+    })
+    .join('');
+  el.chatLog.scrollTop = el.chatLog.scrollHeight;
 }
 
-function bindChat() {
+async function sendConsole(text) {
+  const trimmed = String(text || '').trim();
+  const pr = state.selectedPr;
+  if (!trimmed || !pr || state.console.busy) return;
+  if (!cursor) {
+    openSettings(false);
+    return;
+  }
+  const agent = pr.agent;
+  state.console.busy = true;
+  el.chatSend.disabled = true;
+  try {
+    if (agent) {
+      state.console.pending.push({ text: trimmed });
+      renderConsole();
+      await cursor.followup(agent.id, trimmed);
+      setTimeout(() => refreshConsole(), 1500);
+    } else {
+      const launched = await cursor.launch({
+        repository: `https://github.com/${pr.repo}`,
+        ref: pr.branch,
+        prompt: trimmed,
+      });
+      toast('◇ Cursor agent launched', `${pr.repo}@${pr.branch}`);
+      if (launched?.id) {
+        state.agents = [launched, ...state.agents];
+        pr.agent = launched;
+        state.console = { agentId: launched.id, convo: [], pending: [{ text: trimmed }], busy: false };
+      }
+      renderSidebar();
+      renderConsole();
+      pollNow();
+    }
+  } catch (err) {
+    toast('Cursor request failed', err.message, 'bad');
+  } finally {
+    state.console.busy = false;
+    el.chatSend.disabled = false;
+  }
+}
+
+function bindConsole() {
   el.composer.addEventListener('submit', (e) => {
     e.preventDefault();
     const text = el.chatInput.value;
     el.chatInput.value = '';
     autoGrow();
-    sendChat(text);
+    sendConsole(text);
   });
   el.chatInput.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && !e.shiftKey) {
@@ -705,13 +845,9 @@ function bindChat() {
     }
   });
   el.chatInput.addEventListener('input', autoGrow);
-  el.chatStop.addEventListener('click', () => chatAbort?.abort());
-  $('chat-clear').addEventListener('click', () => {
-    persistChat(chatKeyFor(), []);
-    loadChatHistory();
-  });
-  $('chat-summarize').addEventListener('click', () => {
-    sendChat('Summarize this pull request: what changed, why it matters, and any risks or things I should review carefully.', true);
+  el.agentOpen.addEventListener('click', () => {
+    const a = state.selectedPr?.agent;
+    if (a && (a.url || a.prUrl)) window.open(a.url || a.prUrl, '_blank', 'noreferrer');
   });
 }
 
@@ -783,17 +919,59 @@ function setupDividers() {
 
 /* ─────────────────────────────── settings modal ─────────────────────────── */
 
+async function fetchHealth() {
+  try {
+    const res = await fetch('/api/health');
+    state.health = await res.json();
+  } catch {
+    state.health = { githubOAuth: false, linearOAuth: false, cursorProxy: false };
+  }
+}
+
+async function showIdentities() {
+  const s = state.settings;
+  const set = (id, text, ok = true) => {
+    const chip = $(id);
+    chip.className = `chip ${ok ? 'ok' : 'bad'}`;
+    chip.textContent = text;
+  };
+  if (s.githubToken && gh) {
+    gh.api('/user').then((u) => set('gh-identity', `connected as ${u.login}`)).catch((e) => set('gh-identity', e.message, false));
+  } else $('gh-identity').textContent = '';
+  if (s.cursorKey && cursor) {
+    cursor.me().then((m) => set('cursor-identity', `connected as ${m.userEmail || m.apiKeyName || 'key active'}`)).catch((e) => set('cursor-identity', e.message, false));
+  } else $('cursor-identity').textContent = '';
+  if (s.linearToken && linear) {
+    linear.viewer().then((v) => set('linear-identity', `connected as ${v.name}`)).catch((e) => set('linear-identity', e.message, false));
+  } else $('linear-identity').textContent = '';
+}
+
 function openSettings(onboarding = false) {
   state.modalOpen = true;
   el.onboardingNote.classList.toggle('hidden', !onboarding);
+
+  $('gh-signin').classList.toggle('hidden', !state.health.githubOAuth);
+  $('linear-signin').classList.toggle('hidden', !state.health.linearOAuth);
+  const ghHint = $('gh-oauth-hint');
+  ghHint.classList.toggle('hidden', state.health.githubOAuth);
+  ghHint.textContent = state.health.githubOAuth
+    ? ''
+    : 'Sign-in button appears when GITHUB_CLIENT_ID/SECRET are configured on the server (see README).';
+  const linHint = $('linear-oauth-hint');
+  linHint.classList.toggle('hidden', state.health.linearOAuth);
+  linHint.textContent = state.health.linearOAuth
+    ? ''
+    : 'Sign-in button appears when LINEAR_CLIENT_ID/SECRET are configured on the server (see README).';
+
   $('set-github').value = state.settings.githubToken || '';
-  $('set-anthropic').value = state.settings.anthropicApiKey || '';
+  $('set-cursor').value = state.settings.cursorKey || '';
+  $('set-linear').value = state.settings.linearToken || '';
   $('set-repos').value = (state.settings.repos || []).join('\n');
-  $('set-model').value = state.settings.claudeModel || 'claude-sonnet-5';
   $('set-poll').value = state.settings.pollSeconds || 45;
   el.modalStatus.textContent = '';
   el.modalBackdrop.classList.remove('hidden');
-  setTimeout(() => $('set-github').focus(), 50);
+  clients();
+  showIdentities();
 }
 
 function closeSettings() {
@@ -815,30 +993,33 @@ function bindSettings() {
     }
   });
 
+  $('gh-signin').addEventListener('click', () => {
+    location.href = '/api/auth/github/start';
+  });
+  $('linear-signin').addEventListener('click', () => {
+    location.href = '/api/auth/linear/start';
+  });
+
   $('modal-save').addEventListener('click', () => {
     state.settings = {
       ...state.settings,
       githubToken: $('set-github').value.trim(),
-      anthropicApiKey: $('set-anthropic').value.trim(),
+      cursorKey: $('set-cursor').value.trim(),
+      linearToken: $('set-linear').value.trim(),
       repos: $('set-repos').value
         .split('\n')
         .map((r) => r.trim().replace(/^https?:\/\/github\.com\//i, '').replace(/\.git$/i, '').replace(/\/+$/, ''))
         .filter((r) => /^[\w.-]+\/[\w.-]+$/.test(r)),
-      claudeModel: $('set-model').value,
       pollSeconds: Math.max(15, Number($('set-poll').value) || 45),
     };
     localStorage.setItem(LS.settings, JSON.stringify(state.settings));
-    updateConnDots();
+    clients();
     restartPollTimer();
     pollNow();
+    renderConsole();
     el.modalStatus.textContent = 'Saved ✓ — syncing…';
     setTimeout(closeSettings, 700);
   });
-}
-
-function updateConnDots() {
-  el.connClaude.className = `conn-dot ${state.settings.anthropicApiKey ? '' : 'off'}`;
-  if (!state.settings.githubToken) el.connGithub.className = 'conn-dot off';
 }
 
 /* ────────────────────────────────── toolbar ─────────────────────────────── */
@@ -871,21 +1052,23 @@ function bindToolbars() {
 
 /* ─────────────────────────────────── init ───────────────────────────────── */
 
-(function init() {
+(async function init() {
   setupDividers();
-  bindChat();
+  bindConsole();
   bindSettings();
   bindToolbars();
-  updateConnDots();
   renderContext();
   renderPanel();
-  loadChatHistory();
+  renderConsole();
 
   document.addEventListener('visibilitychange', () => {
     if (!document.hidden) pollNow();
   });
 
+  await fetchHealth();
+  clients();
   restartPollTimer();
+
   if (!state.settings.githubToken) {
     handleProjects({ configured: false, repos: [], rateLimit: null, generatedAt: Date.now() });
     openSettings(true);
