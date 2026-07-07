@@ -2,7 +2,7 @@
 
 const { test, beforeEach } = require('node:test');
 const assert = require('node:assert');
-const Cursor = require('../shared/cursor-core');
+const Cursor = require('../web/shared/cursor-core');
 
 let calls;
 

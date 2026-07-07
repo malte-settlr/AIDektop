@@ -2,7 +2,7 @@
 
 const { test, beforeEach } = require('node:test');
 const assert = require('node:assert');
-const Linear = require('../shared/linear-core');
+const Linear = require('../web/shared/linear-core');
 
 let calls;
 

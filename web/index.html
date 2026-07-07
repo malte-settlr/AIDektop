@@ -123,6 +123,7 @@
             <span id="gh-identity" class="chip"></span>
           </div>
           <button id="gh-signin" class="oauth-btn" type="button">Continue with GitHub</button>
+          <div id="gh-noapi" class="field-hint hidden">This deployment has no <code>/api</code> server, so one-click sign-in is unavailable — paste a token below (or run <code>npm run web</code> / deploy to Vercel).</div>
           <div id="gh-device" class="device-box hidden">
             <div class="device-row">
               <span class="device-label">Your code</span>
@@ -154,6 +155,7 @@
             <span id="cursor-identity" class="chip"></span>
           </div>
           <button id="cursor-open" class="oauth-btn" type="button">Get key from cursor.com ↗ (you're signed in there)</button>
+          <div id="cursor-noapi" class="field-hint hidden">Heads up: static hosting can't proxy api.cursor.com — the agent console needs <code>npm run web</code> or a Vercel deployment.</div>
           <label class="field">
             <input id="set-cursor" type="password" placeholder="Paste the API key here" autocomplete="off" />
             <span class="field-hint">Cursor's integration auth is an API key (no OAuth): Dashboard → Integrations → API Keys. Powers the agent console + pipeline states.</span>
@@ -191,9 +193,9 @@
     </div>
   </div>
 
-  <script src="../shared/github-core.js"></script>
-  <script src="../shared/linear-core.js"></script>
-  <script src="../shared/cursor-core.js"></script>
+  <script src="shared/github-core.js"></script>
+  <script src="shared/linear-core.js"></script>
+  <script src="shared/cursor-core.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

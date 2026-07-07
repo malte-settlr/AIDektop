@@ -922,9 +922,12 @@ function setupDividers() {
 async function fetchHealth() {
   try {
     const res = await fetch('/api/health');
+    if (!res.ok) throw new Error(`health ${res.status}`);
     state.health = await res.json();
   } catch {
-    state.health = { githubOAuth: false, linearOAuth: false, cursorProxy: false };
+    // no /api server — pure static hosting (or file://). Sign-in flows and the
+    // Cursor proxy need the server; tokens pasted by hand still work fully.
+    state.health = { ok: false, githubOAuth: false, githubClientId: null, linearOAuth: false, cursorProxy: false };
   }
 }
 
@@ -950,12 +953,18 @@ function openSettings(onboarding = false) {
   state.modalOpen = true;
   el.onboardingNote.classList.toggle('hidden', !onboarding);
 
-  // "Continue with GitHub" always shows: redirect OAuth when the server has a
-  // secret, otherwise the secret-less Device Flow (needs only a client id).
+  // "Continue with GitHub" shows when an /api server exists: redirect OAuth
+  // when it has a secret, otherwise the secret-less Device Flow (client id only).
+  const apiAvailable = state.health.ok !== false;
+  $('gh-signin').classList.toggle('hidden', !apiAvailable);
+  $('gh-noapi').classList.toggle('hidden', apiAvailable);
+  $('cursor-noapi').classList.toggle('hidden', state.health.cursorProxy !== false);
   $('linear-signin').classList.toggle('hidden', !state.health.linearOAuth);
-  const needsClientId = !state.health.githubOAuth && !state.health.githubClientId;
+  const needsClientId = apiAvailable && !state.health.githubOAuth && !state.health.githubClientId;
   $('gh-clientid-box').classList.toggle('hidden', !needsClientId);
   $('set-gh-clientid').value = state.settings.githubClientId || '';
+  // without a server the pasted-token path is the only one — surface it
+  document.querySelector('#modal-backdrop .advanced')?.toggleAttribute('open', !apiAvailable);
 
   $('set-github').value = state.settings.githubToken || '';
   $('set-cursor').value = state.settings.cursorKey || '';

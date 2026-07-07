@@ -2,7 +2,7 @@
 
 const { test, beforeEach } = require('node:test');
 const assert = require('node:assert');
-const GitHub = require('../shared/github-core');
+const GitHub = require('../web/shared/github-core');
 
 /* Router-based fetch mock: maps URL substrings to JSON responses. */
 let routes;

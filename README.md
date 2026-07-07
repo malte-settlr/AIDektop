@@ -13,7 +13,7 @@ AI Workspace design. One screen, three columns.
 └────────────┴──────────────────────────────┴──────────────────────────┘
 ```
 
-Two flavors share one engine (`shared/`):
+Two flavors share one engine (`web/shared/`):
 
 - **`web/` — the main app.** Runs in any Chrome-like browser, wired to each tool's real
   API and login method:
@@ -40,8 +40,14 @@ npm run web        # → http://localhost:5173/web/   (no dependencies, no build
 ```
 
 `server.js` serves the static app **and** the `/api` routes (OAuth + Cursor proxy).
-Deploying to Vercel works out of the box: the repo is a static site and `api/` becomes
-serverless functions running the same handlers.
+Deploying to Vercel works out of the box: import the repo (leave the root directory at
+the repo root), the static files are served as-is and `api/` becomes serverless functions
+running the same handlers.
+
+`web/` is fully self-contained (its own styles + `web/shared/` scripts), so it also renders
+correctly from any plain static host, a deploy rooted at `web/`, or even `file://` —
+in those cases there is no `/api`, so the one-click sign-in and the Cursor agent console
+are disabled with a hint, while pasted GitHub/Linear tokens keep everything else working.
 
 ### Signing in — how it uses the sessions Chrome already has
 
@@ -89,10 +95,10 @@ Each PR card derives its state live from the APIs:
 
 ## How it's organized
 
-- `shared/github-core.js` — REST polling + state derivation + Vercel preview discovery
+- `web/shared/github-core.js` — REST polling + state derivation + Vercel preview discovery
   (Deployments API → vercel[bot] comment → commit status), SHA-scoped enrichment cache.
-- `shared/cursor-core.js` — Background Agents client + agent↔PR matching.
-- `shared/linear-core.js` — GraphQL client, my-issues, identifier extraction.
+- `web/shared/cursor-core.js` — Background Agents client + agent↔PR matching.
+- `web/shared/linear-core.js` — GraphQL client, my-issues, identifier extraction.
 - `server/handlers.js` — framework-free `/api` router (OAuth flows, Cursor proxy, health);
   `server.js` mounts it locally, `api/**` re-export it as Vercel functions.
 - `web/` — the shell UI (sidebar, PR panel with Overview/Diff/Activity, agent console,
@@ -102,7 +108,7 @@ Each PR card derives its state live from the APIs:
 ## Tests
 
 ```bash
-npm test           # 37 node:test cases, no network
+npm test           # 39 node:test cases, no network
 ```
 
 Covers GitHub state derivation and all Vercel-discovery paths, Cursor agent

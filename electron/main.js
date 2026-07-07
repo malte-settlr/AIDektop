@@ -3,8 +3,8 @@
 const path = require('path');
 const { app, BrowserWindow, ipcMain, Menu, shell } = require('electron');
 const Store = require('./store');
-const GitHub = require('../shared/github-core');
-const { streamChat, buildSystem } = require('../shared/claude-core');
+const GitHub = require('../web/shared/github-core');
+const { streamChat, buildSystem } = require('../web/shared/claude-core');
 const ViewManager = require('./views');
 
 // Software rendering in headless/VM environments (smoke tests, CI)
