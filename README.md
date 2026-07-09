@@ -27,8 +27,11 @@ Two flavors share one engine (`web/shared/`):
   - **Linear** — "Sign in with Linear" (OAuth) or a personal API key (`lin_api_…`).
     GraphQL is CORS-enabled and called directly: your open issues in the sidebar, and PRs
     are linked to issues via identifiers in branch names (`malte/eng-42-…` → ENG-42).
-  - **Vercel** — the right column follows GitHub's Deployments API and reloads the preview
-    iframe whenever a new deployment for the selected PR goes live.
+  - **Vercel** — "Sign in with Vercel" (OAuth) or an access token. When connected, the
+    right column's preview state + URL come straight from Vercel's deployment API (project
+    matched to the PR's GitHub repo, newest deployment on the branch) instead of being
+    inferred from GitHub. Not connected? It still follows GitHub's Deployments API. Either
+    way the preview iframe reloads whenever a new deployment goes live.
 - **`electron/` + `renderer/` — the native Mac app** (earlier iteration, still maintained):
   embeds the real github.com PR page in a `WebContentsView` and uses a Claude API chat.
   `npm start` / `npm run dist`.
@@ -39,7 +42,7 @@ Two flavors share one engine (`web/shared/`):
 npm run web        # → http://localhost:5173/web/   (no dependencies, no build step)
 ```
 
-`server.js` serves the static app **and** the `/api` routes (OAuth + Cursor proxy).
+`server.js` serves the static app **and** the `/api` routes (OAuth + Cursor/Vercel proxies).
 Deploying to Vercel works out of the box: import the repo (leave the root directory at
 the repo root), the static files are served as-is and `api/` becomes serverless functions
 running the same handlers.
@@ -68,13 +71,22 @@ each sign-in is typically a single click, never a password:
 - **Linear — "Continue with Linear"** (redirect OAuth) when `LINEAR_CLIENT_ID`/`SECRET`
   are set (callback `<origin>/api/auth/linear/callback`); otherwise the card's button opens
   **linear.app/settings/api in your signed-in browser** to copy a personal key.
+- **Vercel — "Continue with Vercel"** ([Sign in with Vercel](https://vercel.com/docs/sign-in-with-vercel),
+  redirect OAuth) when `VERCEL_CLIENT_ID`/`SECRET` are set (register the integration at
+  vercel.com/dashboard/integrations/console, callback `<origin>/api/auth/vercel/callback`);
+  otherwise the card's button opens **vercel.com/account/tokens in your signed-in browser**
+  to copy a token. The token exchange happens server-side (never in the page), and because
+  Vercel's API isn't CORS-enabled all Vercel calls go through the same-origin `/api/vercel`
+  proxy. Team installs are handled automatically (the `team_id` from the exchange is
+  appended as `?teamId=` on every request).
 - **Cursor** has no user OAuth — its real integration auth is an API key. The card's button
   opens **cursor.com/dashboard in your signed-in browser**; paste the key once. Optionally
   set `CURSOR_API_KEY` server-side as a shared default.
 
 Env vars go in `.env.local` locally or Vercel project settings when deployed. Tokens land
-in the browser's localStorage; GitHub/Linear are called directly from the page, Cursor
-through the same-origin `/api/cursor` proxy. Nothing is stored server-side.
+in the browser's localStorage; GitHub/Linear are called directly from the page, while
+Cursor and Vercel go through the same-origin `/api/cursor` and `/api/vercel` proxies.
+Nothing is stored server-side.
 
 And the panes themselves *do* ride on Chrome's sessions: the Vercel preview iframe (and
 any links you open) use your existing logins — e.g. password-protected preview deployments
@@ -97,6 +109,8 @@ Each PR card derives its state live from the APIs:
 
 - `web/shared/github-core.js` — REST polling + state derivation + Vercel preview discovery
   (Deployments API → vercel[bot] comment → commit status), SHA-scoped enrichment cache.
+- `web/shared/vercel-core.js` — REST client: identity, project↔repo matching, newest
+  branch deployment → preview state/URL (same shape as the GitHub-derived preview).
 - `web/shared/cursor-core.js` — Background Agents client + agent↔PR matching.
 - `web/shared/linear-core.js` — GraphQL client, my-issues, identifier extraction.
 - `server/handlers.js` — framework-free `/api` router (OAuth flows, Cursor proxy, health);
@@ -108,13 +122,15 @@ Each PR card derives its state live from the APIs:
 ## Tests
 
 ```bash
-npm test           # 39 node:test cases, no network
+npm test           # 49 node:test cases, no network
 ```
 
-Covers GitHub state derivation and all Vercel-discovery paths, Cursor agent
-normalization/matching/launch payloads, Linear queries + identifier linking, the OAuth
-handlers (state cookie, token exchange, 501-without-config), proxy path guarding, and a
-full boot of the Electron main process under a mocked `electron` module.
+Covers GitHub state derivation and all Vercel-discovery paths, Vercel client
+(project↔repo matching, deployment state, teamId), Cursor agent normalization/matching/
+launch payloads, Linear queries + identifier linking, the OAuth handlers for all three
+providers (state cookie, token exchange incl. Vercel team_id, 501-without-config), the
+GitHub/Vercel/Cursor proxy path guards, and a full boot of the Electron main process
+under a mocked `electron` module.
 
 ## Design source
 

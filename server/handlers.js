@@ -109,7 +109,7 @@ const PROVIDERS = {
       if (!res.ok || !data.access_token) {
         throw new Error(data.error_description || data.error || `token exchange failed (${res.status})`);
       }
-      return data.access_token;
+      return { token: data.access_token, patch: {} };
     },
   },
   linear: {
@@ -138,7 +138,38 @@ const PROVIDERS = {
       if (!res.ok || !data.access_token) {
         throw new Error(data.error_description || data.error || `token exchange failed (${res.status})`);
       }
-      return data.access_token;
+      return { token: data.access_token, patch: {} };
+    },
+  },
+  vercel: {
+    label: 'Vercel',
+    // "Sign in with Vercel" — OAuth 2.0 (https://vercel.com/docs/sign-in-with-vercel)
+    authorizeUrl: 'https://vercel.com/oauth/authorize',
+    tokenUrl: 'https://api.vercel.com/v2/oauth/access_token',
+    scope: '', // Vercel scopes are set on the integration, not per-request
+    settingsKey: 'vercelToken',
+    clientId: (env) => env.VERCEL_CLIENT_ID,
+    clientSecret: (env) => env.VERCEL_CLIENT_SECRET,
+    authorizeParams: () => ({}),
+    async exchange({ env, code, redirectUri }) {
+      const form = new URLSearchParams({
+        client_id: env.VERCEL_CLIENT_ID,
+        client_secret: env.VERCEL_CLIENT_SECRET,
+        code,
+        redirect_uri: redirectUri,
+      });
+      const res = await fetch('https://api.vercel.com/v2/oauth/access_token', {
+        method: 'POST',
+        headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json' },
+        body: form.toString(),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.access_token) {
+        throw new Error(data.error_description || data.error || `token exchange failed (${res.status})`);
+      }
+      // team_id is non-null when installed on a Vercel team; the API needs it
+      // appended as ?teamId= on every request, so carry it into settings too
+      return { token: data.access_token, patch: { vercelTeamId: data.team_id || '' } };
     },
   },
 };
@@ -165,7 +196,7 @@ async function authStart(name, { env, origin }) {
   const params = new URLSearchParams({
     client_id: p.clientId(env),
     redirect_uri: `${origin}/api/auth/${name}/callback`,
-    scope: p.scope,
+    ...(p.scope ? { scope: p.scope } : {}),
     state,
     ...p.authorizeParams(),
   });
@@ -182,8 +213,8 @@ async function authCallback(name, { env, origin, query, cookies }) {
     return errorPage(p.label, 'State mismatch — please try signing in again.');
   }
   try {
-    const token = await p.exchange({ env, code: query.code, redirectUri: `${origin}/api/auth/${name}/callback` });
-    return tokenHandoffPage({ [p.settingsKey]: token, [`${name}AuthMode`]: 'oauth' });
+    const { token, patch } = await p.exchange({ env, code: query.code, redirectUri: `${origin}/api/auth/${name}/callback` });
+    return tokenHandoffPage({ [p.settingsKey]: token, [`${name}AuthMode`]: 'oauth', ...patch });
   } catch (err) {
     return errorPage(p.label, err.message);
   }
@@ -257,6 +288,34 @@ async function cursorProxy({ env, method, path, query, headers, body }) {
 }
 
 /**
+ * Same-origin read proxy to api.vercel.com. Vercel's API isn't CORS-enabled,
+ * and its OAuth token shouldn't be exposed to the page — so the browser sends
+ * the token in the Authorization header and this relay forwards GETs to
+ * versioned endpoints (/v6/deployments, /v9/projects, /v2/user, …).
+ */
+async function vercelProxy({ env, method, path, query, headers }) {
+  if (!/^v\d+\/[\w\-./]*$/.test(path) || path.includes('..')) {
+    return json({ error: 'Only versioned /vN/* paths are proxied' }, 400);
+  }
+  if (method !== 'GET') return json({ error: 'Only GET is proxied' }, 405);
+
+  const auth = headers.authorization || (env.VERCEL_TOKEN ? `Bearer ${env.VERCEL_TOKEN}` : null);
+  if (!auth) return json({ error: 'No Vercel token — sign in first' }, 401);
+
+  const qs = query && Object.keys(query).length ? `?${new URLSearchParams(query)}` : '';
+  const res = await fetch(`https://api.vercel.com/${path}${qs}`, {
+    method: 'GET',
+    headers: { Authorization: auth },
+  });
+  const text = await res.text();
+  return {
+    status: res.status,
+    headers: { 'content-type': res.headers.get('content-type') || 'application/json', 'cache-control': 'no-store' },
+    body: text,
+  };
+}
+
+/**
  * Route an /api request. Returns {status, headers, body} or null when the
  * path is not an API route (the caller then serves static files).
  */
@@ -271,6 +330,7 @@ async function handleApi(pathname, { env = process.env, origin, method = 'GET', 
       // (no secret anywhere); the secret never leaves the server
       githubClientId: env.GITHUB_CLIENT_ID || null,
       linearOAuth: providerConfigured('linear', env),
+      vercelOAuth: providerConfigured('vercel', env),
       cursorProxy: true,
       serverCursorKey: !!env.CURSOR_API_KEY,
     });
@@ -288,7 +348,7 @@ async function handleApi(pathname, { env = process.env, origin, method = 'GET', 
     return githubDevice(device[1], { env, payload });
   }
 
-  const auth = pathname.match(/^\/api\/auth\/(github|linear)\/(start|callback)$/);
+  const auth = pathname.match(/^\/api\/auth\/(github|linear|vercel)\/(start|callback)$/);
   if (auth) {
     const [, name, step] = auth;
     return step === 'start'
@@ -299,6 +359,11 @@ async function handleApi(pathname, { env = process.env, origin, method = 'GET', 
   const cursor = pathname.match(/^\/api\/cursor\/(.*)$/);
   if (cursor) {
     return cursorProxy({ env, method, path: cursor[1], query, headers, body });
+  }
+
+  const vercel = pathname.match(/^\/api\/vercel\/(.*)$/);
+  if (vercel) {
+    return vercelProxy({ env, method, path: vercel[1], query, headers });
   }
 
   if (pathname.startsWith('/api/')) return json({ error: 'Not found' }, 404);

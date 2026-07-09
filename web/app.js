@@ -19,6 +19,7 @@ const el = {
   projCount: $('proj-count'),
   projectList: $('project-list'),
   connGithub: $('conn-github'),
+  connVercel: $('conn-vercel'),
   connCursor: $('conn-cursor'),
   connLinear: $('conn-linear'),
   rateInfo: $('rate-info'),
@@ -62,17 +63,19 @@ const readLS = (key, fallback) => {
 const state = {
   settings: readLS(LS.settings, {
     githubToken: '',
+    vercelToken: '',
+    vercelTeamId: '',
     cursorKey: '',
     linearToken: '',
     repos: [],
     pollSeconds: 45,
     enrichTtlSeconds: 150,
   }),
-  health: { githubOAuth: false, linearOAuth: false },
+  health: { githubOAuth: false, linearOAuth: false, vercelOAuth: false },
   data: null,
   agents: [],
   issues: [],
-  providerErr: { github: null, cursor: null, linear: null },
+  providerErr: { github: null, cursor: null, linear: null, vercel: null },
   selectedKey: null,
   selectedPr: null,
   activeTab: 'overview',
@@ -83,6 +86,7 @@ const state = {
 let gh = null;
 let cursor = null;
 let linear = null;
+let vercel = null;
 let pollTimer = null;
 let polling = false;
 const lastDeployKeyByPr = new Map();
@@ -153,7 +157,7 @@ function toast(title, sub, kind = 'ok') {
 /* ─────────────────────────────────── polling ────────────────────────────── */
 
 let lastSyncAt = null;
-const lastErrToast = { github: null, cursor: null, linear: null };
+const lastErrToast = { github: null, cursor: null, linear: null, vercel: null };
 
 function clients() {
   const s = state.settings;
@@ -163,6 +167,10 @@ function clients() {
   if (!s.cursorKey) cursor = null;
   if (s.linearToken && (!linear || linear.token !== s.linearToken)) linear = new LinearCore(s.linearToken);
   if (!s.linearToken) linear = null;
+  if (s.vercelToken && (!vercel || vercel.token !== s.vercelToken || vercel.teamId !== (s.vercelTeamId || ''))) {
+    vercel = new VercelCore(s.vercelToken, { teamId: s.vercelTeamId || '' });
+  }
+  if (!s.vercelToken) vercel = null;
 }
 
 async function pollNow() {
@@ -195,6 +203,7 @@ async function pollNow() {
     payload.generatedAt = Date.now();
 
     decoratePrs(payload);
+    await enhanceVercelPreviews(payload);
     handlePreviewAutoUpdate(payload);
     handleAgentTransitions();
     handleProjects(payload);
@@ -202,6 +211,35 @@ async function pollNow() {
   } finally {
     polling = false;
   }
+}
+
+/**
+ * When Vercel is connected, override each PR's preview with the deployment
+ * state + URL straight from Vercel's API (more reliable than the GitHub-derived
+ * guess). PRs with no linked Vercel project keep their GitHub-based preview.
+ */
+async function enhanceVercelPreviews(payload) {
+  if (!vercel) {
+    state.providerErr.vercel = null;
+    return;
+  }
+  let err = null;
+  for (const repo of payload.repos || []) {
+    for (const pr of repo.prs || []) {
+      try {
+        const vp = await vercel.previewForPr(pr);
+        if (vp && vp.state !== 'none') {
+          pr.preview = { state: vp.state, url: vp.url, deployKey: vp.deployKey };
+          pr.vercelProject = vp.projectName;
+        }
+      } catch (e) {
+        err = e.message || 'Vercel error'; // usually auth/global — stop hammering
+        break;
+      }
+    }
+    if (err) break;
+  }
+  state.providerErr.vercel = err;
 }
 
 /** Attach the matching Cursor agent + linked Linear issue to every PR. */
@@ -230,12 +268,13 @@ function handleProjects(payload) {
   lastSyncAt = payload.generatedAt || Date.now();
 
   el.connGithub.className = `conn-dot ${state.providerErr.github ? 'err' : state.settings.githubToken ? '' : 'off'}`;
+  el.connVercel.className = `conn-dot ${state.providerErr.vercel ? 'err' : state.settings.vercelToken ? '' : 'off'}`;
   el.connCursor.className = `conn-dot ${state.providerErr.cursor ? 'err' : state.settings.cursorKey ? '' : 'off'}`;
   el.connLinear.className = `conn-dot ${state.providerErr.linear ? 'err' : state.settings.linearToken ? '' : 'off'}`;
   el.rateInfo.textContent = payload.rateLimit ? `${payload.rateLimit.remaining} left` : '';
   updateSyncLabel();
 
-  for (const [prov, label] of [['github', 'GitHub'], ['cursor', 'Cursor'], ['linear', 'Linear']]) {
+  for (const [prov, label] of [['github', 'GitHub'], ['vercel', 'Vercel'], ['cursor', 'Cursor'], ['linear', 'Linear']]) {
     const err = state.providerErr[prov];
     if (err && err !== lastErrToast[prov]) toast(`${label} sync problem`, err, 'bad');
     lastErrToast[prov] = err;
@@ -941,6 +980,9 @@ async function showIdentities() {
   if (s.githubToken && gh) {
     gh.api('/user').then((u) => set('gh-identity', `connected as ${u.login}`)).catch((e) => set('gh-identity', e.message, false));
   } else $('gh-identity').textContent = '';
+  if (s.vercelToken && vercel) {
+    vercel.user().then((u) => set('vercel-identity', `connected as ${u.username || u.email || 'account'}`)).catch((e) => set('vercel-identity', e.message, false));
+  } else $('vercel-identity').textContent = '';
   if (s.cursorKey && cursor) {
     cursor.me().then((m) => set('cursor-identity', `connected as ${m.userEmail || m.apiKeyName || 'key active'}`)).catch((e) => set('cursor-identity', e.message, false));
   } else $('cursor-identity').textContent = '';
@@ -960,6 +1002,9 @@ function openSettings(onboarding = false) {
   $('gh-noapi').classList.toggle('hidden', apiAvailable);
   $('cursor-noapi').classList.toggle('hidden', state.health.cursorProxy !== false);
   $('linear-signin').classList.toggle('hidden', !state.health.linearOAuth);
+  // Vercel: OAuth button when configured; its API always needs the /api proxy
+  $('vercel-signin').classList.toggle('hidden', !state.health.vercelOAuth);
+  $('vercel-noapi').classList.toggle('hidden', apiAvailable);
   const needsClientId = apiAvailable && !state.health.githubOAuth && !state.health.githubClientId;
   $('gh-clientid-box').classList.toggle('hidden', !needsClientId);
   $('set-gh-clientid').value = state.settings.githubClientId || '';
@@ -967,6 +1012,7 @@ function openSettings(onboarding = false) {
   document.querySelector('#modal-backdrop .advanced')?.toggleAttribute('open', !apiAvailable);
 
   $('set-github').value = state.settings.githubToken || '';
+  $('set-vercel').value = state.settings.vercelToken || '';
   $('set-cursor').value = state.settings.cursorKey || '';
   $('set-linear').value = state.settings.linearToken || '';
   $('set-repos').value = (state.settings.repos || []).join('\n');
@@ -1102,6 +1148,13 @@ function bindSettings() {
   $('linear-signin').addEventListener('click', () => {
     location.href = '/api/auth/linear/start';
   });
+  $('vercel-signin').addEventListener('click', () => {
+    location.href = '/api/auth/vercel/start';
+  });
+  $('vercel-open').addEventListener('click', () => {
+    window.open('https://vercel.com/account/tokens', '_blank', 'noreferrer');
+    $('set-vercel').focus();
+  });
   $('cursor-open').addEventListener('click', () => {
     window.open('https://cursor.com/dashboard', '_blank', 'noreferrer');
     $('set-cursor').focus();
@@ -1116,6 +1169,7 @@ function bindSettings() {
       ...state.settings,
       githubToken: $('set-github').value.trim(),
       githubClientId: $('set-gh-clientid').value.trim(),
+      vercelToken: $('set-vercel').value.trim(),
       cursorKey: $('set-cursor').value.trim(),
       linearToken: $('set-linear').value.trim(),
       repos: $('set-repos').value

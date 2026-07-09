@@ -33,6 +33,7 @@
         <div id="project-list" class="project-list"></div>
         <div class="side-foot">
           <div class="conn-row"><span id="conn-github" class="conn-dot off"></span> GitHub <span id="rate-info" class="rate"></span></div>
+          <div class="conn-row"><span id="conn-vercel" class="conn-dot off"></span> Vercel</div>
           <div class="conn-row"><span id="conn-cursor" class="conn-dot off"></span> Cursor</div>
           <div class="conn-row"><span id="conn-linear" class="conn-dot off"></span> Linear</div>
         </div>
@@ -151,6 +152,20 @@
 
         <div class="provider">
           <div class="provider-head">
+            <span class="provider-name">▲ Vercel</span>
+            <span id="vercel-identity" class="chip"></span>
+          </div>
+          <button id="vercel-signin" class="oauth-btn hidden" type="button">Continue with Vercel</button>
+          <div id="vercel-noapi" class="field-hint hidden">One-click sign-in needs the <code>/api</code> server — configure <code>VERCEL_CLIENT_ID</code>/<code>SECRET</code> (see README), or paste a token below.</div>
+          <button id="vercel-open" class="oauth-btn" type="button">Get token from vercel.com ↗ (you're signed in there)</button>
+          <label class="field">
+            <input id="set-vercel" type="password" placeholder="Paste an access token here" autocomplete="off" />
+            <span class="field-hint">Account Settings → Tokens. Reads deployment state + URLs for the live preview, straight from Vercel.</span>
+          </label>
+        </div>
+
+        <div class="provider">
+          <div class="provider-head">
             <span class="provider-name">◇ Cursor</span>
             <span id="cursor-identity" class="chip"></span>
           </div>
@@ -194,6 +209,7 @@
   </div>
 
   <script src="shared/github-core.js"></script>
+  <script src="shared/vercel-core.js"></script>
   <script src="shared/linear-core.js"></script>
   <script src="shared/cursor-core.js"></script>
   <script src="app.js"></script>

@@ -10,6 +10,8 @@ const ENV_FULL = {
   GITHUB_CLIENT_SECRET: 'ghsecret',
   LINEAR_CLIENT_ID: 'linid',
   LINEAR_CLIENT_SECRET: 'linsecret',
+  VERCEL_CLIENT_ID: 'vcid',
+  VERCEL_CLIENT_SECRET: 'vcsecret',
   CURSOR_API_KEY: 'server-cursor-key',
 };
 
@@ -26,6 +28,7 @@ test('health reports which providers are configured', async () => {
     githubOAuth: false,
     githubClientId: null,
     linearOAuth: false,
+    vercelOAuth: false,
     cursorProxy: true,
     serverCursorKey: false,
   });
@@ -34,6 +37,7 @@ test('health reports which providers are configured', async () => {
   const body = JSON.parse(full.body);
   assert.equal(body.githubOAuth, true);
   assert.equal(body.linearOAuth, true);
+  assert.equal(body.vercelOAuth, true);
   assert.equal(body.serverCursorKey, true);
 });
 
@@ -139,6 +143,60 @@ test('github device flow relays start and poll with client id only', async () =>
 
   const badPoll = await handleApi('/api/auth/github/device/poll', { env: ENV_FULL, origin: ORIGIN, method: 'POST', body: '{}' });
   assert.equal(badPoll.status, 400);
+});
+
+test('vercel callback exchanges the code and carries team_id into settings', async () => {
+  global.fetch = async (url, opts) => {
+    fetches.push({ url, body: opts.body, contentType: opts.headers['content-type'] });
+    return { ok: true, status: 200, json: async () => ({ access_token: 'vc_tok', team_id: 'team_abc' }) };
+  };
+  const ok = await handleApi('/api/auth/vercel/callback', {
+    env: ENV_FULL,
+    origin: ORIGIN,
+    query: { code: 'vcode', state: 's9' },
+    headers: { cookie: 'aidektop_oauth_state=s9' },
+  });
+  assert.equal(fetches[0].url, 'https://api.vercel.com/v2/oauth/access_token');
+  assert.equal(fetches[0].contentType, 'application/x-www-form-urlencoded');
+  assert.match(fetches[0].body, /code=vcode/);
+  assert.match(ok.body, /"vercelToken":"vc_tok"/);
+  assert.match(ok.body, /"vercelTeamId":"team_abc"/);
+});
+
+test('vercel authorize omits the empty scope param', async () => {
+  const out = await handleApi('/api/auth/vercel/start', { env: ENV_FULL, origin: ORIGIN });
+  assert.equal(out.status, 302);
+  const loc = new URL(out.headers.location);
+  assert.equal(loc.origin + loc.pathname, 'https://vercel.com/oauth/authorize');
+  assert.equal(loc.searchParams.get('client_id'), 'vcid');
+  assert.equal(loc.searchParams.has('scope'), false);
+});
+
+test('vercel proxy forwards GET vN paths with the token and teamId', async () => {
+  global.fetch = async (url, opts) => {
+    fetches.push({ url, auth: opts.headers.Authorization });
+    return { ok: true, status: 200, headers: { get: () => 'application/json' }, text: async () => '{"user":{}}' };
+  };
+
+  const bad = await handleApi('/api/vercel/oauth/token', { env: ENV_FULL, origin: ORIGIN, method: 'GET', headers: {} });
+  assert.equal(bad.status, 400); // not a versioned path
+
+  const wrongMethod = await handleApi('/api/vercel/v2/user', { env: ENV_FULL, origin: ORIGIN, method: 'POST', headers: { authorization: 'Bearer t' } });
+  assert.equal(wrongMethod.status, 405);
+
+  const noTok = await handleApi('/api/vercel/v2/user', { env: {}, origin: ORIGIN, method: 'GET', headers: {} });
+  assert.equal(noTok.status, 401);
+
+  const ok = await handleApi('/api/vercel/v6/deployments', {
+    env: ENV_FULL,
+    origin: ORIGIN,
+    method: 'GET',
+    query: { projectId: 'p1', teamId: 'team_abc' },
+    headers: { authorization: 'Bearer vc_tok' },
+  });
+  assert.equal(ok.status, 200);
+  assert.equal(fetches[0].url, 'https://api.vercel.com/v6/deployments?projectId=p1&teamId=team_abc');
+  assert.equal(fetches[0].auth, 'Bearer vc_tok');
 });
 
 test('cursor proxy forwards only /v0/*, preferring the caller key over env', async () => {
